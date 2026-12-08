@@ -19,7 +19,7 @@
 //!   model.norm.weight                        → final_norm
 //!   lm_head.weight                           → lm_head
 
-use crate::{model::{ModelWeights, LayerWeights}, config::ModelConfig, Result, LlmError};
+use crate::{model::{AttentionBias, ModelWeights, LayerWeights}, config::ModelConfig, Result, LlmError};
 use rocm_backend::{GpuDevice, DeviceTensor};
 use half::f16;
 use memmap2::Mmap;
@@ -85,6 +85,9 @@ fn load_safetensors(
     dir:       &Path,
     device:    &Arc<GpuDevice>,
 ) -> Result<ModelWeights> {
+    if config.qkv_bias && !device.is_metal() {
+        return Err(LlmError::Load("QKV biases require the Metal inference backend".into()));
+    }
     // Collect all shard paths sorted
     let mut shards: Vec<_> = fs::read_dir(dir)
         .map_err(|e| LlmError::Load(e.to_string()))?
@@ -111,11 +114,14 @@ fn load_safetensors(
     }
 
     // Helper: load one named tensor as f16 DeviceTensor
-    let load_tensor = |name: &str, expected_shape: &[usize]| -> Result<DeviceTensor<f16>> {
+    let load = |name: &str, expected_shape: &[usize], transpose: bool, split_rope: bool|
+        -> Result<DeviceTensor<f16>>
+    {
         if let Some(meta) = tensor_map.get(name) {
             let data = read_tensor_data(meta, &shards)?;
             // Convert to f16 if needed
             let f16_data: Vec<f16> = match meta.dtype.as_str() {
+                "BF16" if device.is_metal() => crate::inference::bf16_to_f16_vec(&data),
                 "F16" | "BF16" => {
                     data.chunks_exact(2)
                         .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
@@ -126,13 +132,40 @@ fn load_safetensors(
                         .map(|b| f16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
                         .collect()
                 }
+                other if device.is_metal() => {
+                    return Err(LlmError::Load(format!("unsupported dtype {other} for {name}")));
+                }
                 other => {
                     warn!("Unsupported dtype {other} for {name}, using zeros");
                     vec![f16::ZERO; expected_shape.iter().product()]
                 }
             };
+            if transpose {
+                let [input, output] = [expected_shape[0], expected_shape[1]];
+                if meta.shape != [output, input] || f16_data.len() != input * output {
+                    return Err(LlmError::Load(format!("unexpected shape for projection {name}")));
+                }
+                let transposed = if split_rope {
+                    interleave_rope_projection(&f16_data, input, output, config.head_dim)?
+                } else {
+                    crate::inference::transpose_weight(&f16_data, output, input)
+                };
+                return Ok(DeviceTensor::from_slice(&transposed, expected_shape)?);
+            }
+            if device.is_metal() && (meta.shape != expected_shape
+                || f16_data.len() != expected_shape.iter().product::<usize>()) {
+                return Err(LlmError::Load(format!("unexpected shape for tensor {name}")));
+            }
+            if split_rope && expected_shape.len() == 1 {
+                let interleaved = interleave_rope_projection(
+                    &f16_data, 1, expected_shape[0], config.head_dim,
+                )?;
+                return Ok(DeviceTensor::from_slice(&interleaved, expected_shape)?);
+            }
             DeviceTensor::from_slice(&f16_data, expected_shape)
                 .map_err(LlmError::Backend)
+        } else if device.is_metal() {
+            Err(LlmError::Load(format!("tensor {name} missing from checkpoint")))
         } else {
             warn!("Tensor '{name}' not found in checkpoint, using zeros");
             let numel = expected_shape.iter().product();
@@ -140,6 +173,13 @@ fn load_safetensors(
             DeviceTensor::from_slice(&zeros, expected_shape)
                 .map_err(LlmError::Backend)
         }
+    };
+
+    let load_tensor = |name: &str, shape: &[usize]| load(name, shape, false, false);
+    // Hugging Face stores projection weights as [output, input].
+    let load_projection = |name: &str, shape: &[usize]| load(name, shape, device.is_metal(), false);
+    let load_qk = |name: &str, shape: &[usize]| {
+        load(name, shape, device.is_metal(), !config.rope_interleaved)
     };
 
     let cfg = config;
@@ -154,15 +194,27 @@ fn load_safetensors(
     let mut layers = Vec::with_capacity(cfg.num_layers);
     for i in 0..cfg.num_layers {
         let prefix = format!("model.layers.{i}");
+        let attention_bias = if cfg.qkv_bias {
+            let q_dim = cfg.num_heads * cfg.head_dim;
+            let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+            Some(AttentionBias {
+                query: load(&format!("{prefix}.self_attn.q_proj.bias"), &[q_dim], false, !cfg.rope_interleaved)?,
+                key: load(&format!("{prefix}.self_attn.k_proj.bias"), &[kv_dim], false, !cfg.rope_interleaved)?,
+                value: load_tensor(&format!("{prefix}.self_attn.v_proj.bias"), &[kv_dim])?,
+            })
+        } else {
+            None
+        };
         let layer = LayerWeights {
-            wq:       load_tensor(&format!("{prefix}.self_attn.q_proj.weight"), &[cfg.hidden_dim, cfg.num_heads * cfg.head_dim])?,
-            wk:       load_tensor(&format!("{prefix}.self_attn.k_proj.weight"), &[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim])?,
-            wv:       load_tensor(&format!("{prefix}.self_attn.v_proj.weight"), &[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim])?,
-            wo:       load_tensor(&format!("{prefix}.self_attn.o_proj.weight"), &[cfg.num_heads * cfg.head_dim, cfg.hidden_dim])?,
+            attention_bias,
+            wq:       load_qk(&format!("{prefix}.self_attn.q_proj.weight"), &[cfg.hidden_dim, cfg.num_heads * cfg.head_dim])?,
+            wk:       load_qk(&format!("{prefix}.self_attn.k_proj.weight"), &[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim])?,
+            wv:       load_projection(&format!("{prefix}.self_attn.v_proj.weight"), &[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim])?,
+            wo:       load_projection(&format!("{prefix}.self_attn.o_proj.weight"), &[cfg.num_heads * cfg.head_dim, cfg.hidden_dim])?,
             attn_norm: load_tensor(&format!("{prefix}.input_layernorm.weight"),          &[cfg.hidden_dim])?,
-            w_gate:   load_tensor(&format!("{prefix}.mlp.gate_proj.weight"),             &[cfg.hidden_dim, cfg.intermediate_dim])?,
-            w_up:     load_tensor(&format!("{prefix}.mlp.up_proj.weight"),               &[cfg.hidden_dim, cfg.intermediate_dim])?,
-            w_down:   load_tensor(&format!("{prefix}.mlp.down_proj.weight"),             &[cfg.intermediate_dim, cfg.hidden_dim])?,
+            w_gate:   load_projection(&format!("{prefix}.mlp.gate_proj.weight"),             &[cfg.hidden_dim, cfg.intermediate_dim])?,
+            w_up:     load_projection(&format!("{prefix}.mlp.up_proj.weight"),               &[cfg.hidden_dim, cfg.intermediate_dim])?,
+            w_down:   load_projection(&format!("{prefix}.mlp.down_proj.weight"),             &[cfg.intermediate_dim, cfg.hidden_dim])?,
             ffn_norm: load_tensor(&format!("{prefix}.post_attention_layernorm.weight"),  &[cfg.hidden_dim])?,
         };
         layers.push(layer);
@@ -181,6 +233,28 @@ fn load_safetensors(
 
     info!("All weights loaded successfully");
     Ok(ModelWeights { embed_tokens, layers, final_norm, lm_head })
+}
+
+/// Transpose the projection and place the two halves of each RoPE head in adjacent pairs.
+fn interleave_rope_projection(
+    weights: &[f16],
+    input: usize,
+    output: usize,
+    head_dim: usize,
+) -> Result<Vec<f16>> {
+    if head_dim == 0 || head_dim % 2 != 0 || output % head_dim != 0 {
+        return Err(LlmError::Load("invalid head dimensions for split RoPE".into()));
+    }
+    let mut transposed = vec![f16::ZERO; weights.len()];
+    for channel in 0..output {
+        let head_start = channel / head_dim * head_dim;
+        let channel_in_head = channel % head_dim;
+        let source = head_start + channel_in_head / 2 + channel_in_head % 2 * (head_dim / 2);
+        for i in 0..input {
+            transposed[i * output + channel] = weights[source * input + i];
+        }
+    }
+    Ok(transposed)
 }
 
 // ── Safetensors header parser ─────────────────────────────────────────────────

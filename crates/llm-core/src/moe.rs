@@ -95,6 +95,9 @@ impl MoEInferenceEngine {
         config: ModelConfig,
         weights: MoEModelWeights,
     ) -> Result<Self> {
+        if device.is_metal() {
+            return Err(LlmError::Load("Metal inference currently supports dense models only".into()));
+        }
         let kv_caches = (0..config.num_layers)
             .map(|_| {
                 Ok(MoEKVCache {

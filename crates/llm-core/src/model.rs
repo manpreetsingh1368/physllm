@@ -6,8 +6,15 @@ use half::f16;
 use std::sync::Arc;
 use tracing::{debug, trace};
 
+pub struct AttentionBias {
+    pub query: DeviceTensor<f16>,
+    pub key: DeviceTensor<f16>,
+    pub value: DeviceTensor<f16>,
+}
+
 /// Weight tensors for a single transformer layer.
 pub struct LayerWeights {
+    pub attention_bias: Option<AttentionBias>,
     // Attention projections
     pub wq:   DeviceTensor<f16>,   // [hidden, num_heads * head_dim]
     pub wk:   DeviceTensor<f16>,   // [hidden, num_kv_heads * head_dim]
@@ -217,6 +224,7 @@ impl ModelWeights {
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for _ in 0..cfg.num_layers {
             layers.push(LayerWeights {
+                attention_bias: None,
                 wq:       init(&[cfg.hidden_dim, cfg.num_heads * cfg.head_dim], scale)?,
                 wk:       init(&[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim], scale)?,
                 wv:       init(&[cfg.hidden_dim, cfg.num_kv_heads * cfg.head_dim], scale)?,

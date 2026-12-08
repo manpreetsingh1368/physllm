@@ -5,3 +5,5 @@ models/
 *.a
 *.safetensors
 Cargo.lock
+
+.physllm/

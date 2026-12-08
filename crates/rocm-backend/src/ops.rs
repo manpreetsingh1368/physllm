@@ -17,6 +17,11 @@ pub fn matmul_f16(
     b:   &DeviceTensor<f16>,   // [K, N]
     c:   &mut DeviceTensor<f16>, // [M, N]
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.matmul(a, b, c);
+    }
+
     let m = a.rows();
     let k = a.cols();
     let n = b.cols();
@@ -68,6 +73,33 @@ pub fn matmul_f16(
         c.copy_from_host(&c_f16)?;
     }
 
+    Ok(())
+}
+
+/// Weight matrix, optional output bias, and destination for a single projection.
+pub type F16Projection<'a> = (
+    &'a DeviceTensor<f16>,
+    Option<&'a DeviceTensor<f16>>,
+    &'a mut DeviceTensor<f16>,
+);
+
+/// Project one activation through independent weight matrices.
+pub fn matmul_f16_batch(
+    dev: &GpuDevice,
+    input: &DeviceTensor<f16>,
+    projections: &mut [F16Projection<'_>],
+) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.matmul_batch(input, projections);
+    }
+
+    if projections.iter().any(|(_, bias, _)| bias.is_some()) {
+        return Err(BackendError::KernelLaunch("biased projection requires Metal".into()));
+    }
+    for (weights, _, output) in projections {
+        matmul_f16(dev, input, weights, output)?;
+    }
     Ok(())
 }
 
@@ -371,6 +403,11 @@ pub fn rms_norm_gpu(
     output: &mut DeviceTensor<f16>,
     eps: f32,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.normalize(input, weight, output, eps);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         let batch = input.rows() as i32;
@@ -390,6 +427,11 @@ pub fn rope_gpu(
     num_heads: usize, seq_len: usize, head_dim: usize,
     position_offset: usize, theta: f32,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.rotate(qk, num_heads, seq_len, head_dim, position_offset, theta);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_rope_gpu(
@@ -408,6 +450,11 @@ pub fn silu_multiply_gpu(
     up: &DeviceTensor<f16>,
     output: &mut DeviceTensor<f16>,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.swiglu(gate, up, output);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_silu_multiply(
@@ -424,6 +471,11 @@ pub fn residual_add_gpu(
     output: &mut DeviceTensor<f16>,
     residual: &DeviceTensor<f16>,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.residual(output, residual);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_residual_add(
@@ -442,6 +494,11 @@ pub fn embedding_gpu(
     output: &mut DeviceTensor<f16>,
     hidden_dim: usize,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.embedding(embed_table, token_ids, output, hidden_dim);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_embedding_lookup(
@@ -461,6 +518,11 @@ pub fn lm_head_gpu(
     logits: &mut DeviceTensor<f32>,
     hidden_dim: usize, vocab_size: usize,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.project_logits(hidden, weight, logits, hidden_dim, vocab_size);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_lm_head(
@@ -496,6 +558,11 @@ pub fn kv_cache_update_gpu(
     new_kv: &DeviceTensor<f16>,
     position: usize, num_heads: usize, head_dim: usize,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if dev.is_metal() {
+        return crate::metal_ops::update_cache(cache, new_kv, position, num_heads, head_dim);
+    }
+
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {
         launch_kv_cache_update(
@@ -514,6 +581,11 @@ pub fn flash_attention_v2(
     num_heads: usize, num_kv_heads: usize,
     seq_q: usize, seq_kv: usize, head_dim: usize,
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    if let Some(metal) = &dev.metal {
+        return metal.attention(q, k, v, out, num_heads, num_kv_heads, seq_q, seq_kv, head_dim);
+    }
+
     let scale = 1.0 / (head_dim as f32).sqrt();
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     unsafe {

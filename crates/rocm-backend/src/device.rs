@@ -3,7 +3,10 @@
 use crate::{BackendError, Result};
 use std::sync::Arc;
 use parking_lot::Mutex;
-use tracing::{info, warn};
+#[cfg(feature = "rocm")]
+use tracing::info;
+#[cfg(all(not(feature = "rocm"), any(not(target_os = "macos"), not(feature = "metal"), feature = "cuda")))]
+use tracing::warn;
 
 /// Properties of a detected AMD GPU.
 #[derive(Debug, Clone)]
@@ -19,11 +22,23 @@ pub struct GpuProperties {
     pub rocm_version:     String,
 }
 
+/// Metal storage reported immediately after model weight upload.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MetalWeightStorage {
+    pub tensors: usize,
+    pub uploaded_tensors: usize,
+    pub private_tensors: usize,
+    pub private_bytes: u64,
+    pub unified_memory: bool,
+}
+
 /// A handle to a single AMD GPU device.
 #[derive(Debug)]
 pub struct GpuDevice {
     pub props:   GpuProperties,
     stream:      Arc<Mutex<RawStream>>,
+    #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+    pub(crate) metal: Option<crate::metal_ops::MetalKernels>,
 }
 
 // Raw pointer wrapper (HIP stream); Send/Sync are safe because we serialise via Mutex.
@@ -33,8 +48,19 @@ unsafe impl Send for RawStream {}
 unsafe impl Sync for RawStream {}
 
 impl GpuDevice {
-    /// Enumerate and open the best available AMD GPU.
+    /// Open the preferred accelerator, or fall back to CPU if none is available.
     pub fn open_best() -> Result<Self> {
+        #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+        {
+            match std::env::var("PHYSLLM_DEVICE").as_deref() {
+                Ok("cpu") => return Ok(Self::cpu()),
+                Ok(index) => return Self::open_device(index.parse().map_err(|_| {
+                    BackendError::DeviceNotFound(format!("invalid PHYSLLM_DEVICE: {index}"))
+                })?),
+                Err(_) if metal_backend::MetalBackend::devices().is_empty() => return Ok(Self::cpu()),
+                Err(_) => {}
+            }
+        }
         Self::open_device(0)
     }
 
@@ -92,24 +118,69 @@ impl GpuDevice {
             }
         }
 
-        #[cfg(not(feature = "rocm"))]
+        #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
         {
-            warn!("ROCm not enabled; using CPU fallback device.");
-            Ok(GpuDevice {
-                props: GpuProperties {
-                    device_id: -1,
-                    name: "CPU Fallback".into(),
-                    gfx_arch: "none".into(),
-                    vram_total_mb: 0,
-                    vram_free_mb: 0,
-                    compute_units: rayon::current_num_threads() as u32,
-                    wavefront_size: 0,
-                    max_workgroup: 0,
-                    rocm_version: "N/A".into(),
-                },
-                stream: Arc::new(Mutex::new(RawStream(std::ptr::null_mut()))),
-            })
+            let device = metal_backend::MetalBackend::devices().into_iter()
+                .nth(idx as usize)
+                .ok_or_else(|| BackendError::DeviceNotFound(format!("Metal device index {idx}")))?;
+            let mut gpu = Self::cpu();
+            gpu.props.device_id = idx;
+            gpu.props.name = device.name().to_owned();
+            gpu.props.gfx_arch = "Metal".into();
+            gpu.props.compute_units = 0;
+            // The recommended working set is a budget, not a VRAM size.
+            gpu.metal = Some(crate::metal_ops::MetalKernels::new(device)?);
+            Ok(gpu)
         }
+
+        #[cfg(all(not(feature = "rocm"), any(not(target_os = "macos"), not(feature = "metal"), feature = "cuda")))]
+        {
+            warn!("Using CPU fallback device.");
+            Ok(Self::cpu())
+        }
+    }
+
+    #[cfg(not(feature = "rocm"))]
+    fn cpu() -> Self {
+        Self {
+            props: GpuProperties {
+                device_id: -1,
+                name: "CPU Fallback".into(),
+                gfx_arch: "none".into(),
+                vram_total_mb: 0,
+                vram_free_mb: 0,
+                compute_units: rayon::current_num_threads() as u32,
+                wavefront_size: 0,
+                max_workgroup: 0,
+                rocm_version: "N/A".into(),
+            },
+            stream: Arc::new(Mutex::new(RawStream(std::ptr::null_mut()))),
+            #[cfg(all(target_os = "macos", feature = "metal", not(feature = "cuda")))]
+            metal: None,
+        }
+    }
+
+    pub fn is_metal(&self) -> bool {
+        #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+        {
+            self.metal.is_some()
+        }
+        #[cfg(not(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda")))))]
+        {
+            false
+        }
+    }
+
+    /// Keep reusable inference weights in Metal buffers when the working set fits.
+    pub fn prepare_inference_weights(
+        &self,
+        _weights: &mut [&mut crate::DeviceTensor<half::f16>],
+    ) -> Result<Option<MetalWeightStorage>> {
+        #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+        if let Some(metal) = &self.metal {
+            return metal.keep_weights(_weights).map(Some);
+        }
+        Ok(None)
     }
 
     /// Synchronise the HIP stream (wait for all GPU ops to complete).

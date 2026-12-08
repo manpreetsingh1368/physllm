@@ -6,6 +6,8 @@
 pub mod device;
 pub mod kernels;
 pub mod memory;
+#[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
+mod metal_ops;
 pub mod hipblas_ffi;
 pub mod ops;
 pub mod tensor;
@@ -21,7 +23,7 @@ pub use tensor::DeviceTensor;
 
 // Export ALL operations (old + new GPU ops)
 pub use ops::{
-    matmul_f16, flash_attention, rope_embed, rms_norm,
+    matmul_f16, matmul_f16_batch, flash_attention, rope_embed, rms_norm,
     // New 100% GPU operations
     rms_norm_gpu, rope_gpu, silu_multiply_gpu, residual_add_gpu,
     embedding_gpu, lm_head_gpu, softmax_sample_gpu,

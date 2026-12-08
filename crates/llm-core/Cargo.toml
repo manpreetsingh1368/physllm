@@ -28,3 +28,15 @@ uuid.workspace         = true
 
 # Tokenizer — use tokenizers crate without default features to avoid heavy native deps
 tokenizers = "0.15"
+
+axum = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+
+[[bin]]
+name = "physllm-chat"
+path = "src/bin/physllm-chat/main.rs"
+required-features = ["web-chat"]
+
+[features]
+metal = ["rocm-backend/metal"]
+web-chat = ["metal", "dep:axum", "dep:tokio-stream"]

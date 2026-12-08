@@ -10,7 +10,7 @@ members = [
     "crates/api-server",
     "crates/trainer",
     "crates/tensor-parallel",
-    "crates/voice-io", "crates/metal-backend",
+    "crates/voice-io",
 ]
 
 [workspace.package]

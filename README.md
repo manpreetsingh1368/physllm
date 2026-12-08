@@ -12,6 +12,82 @@ A custom LLM runtime with 20 hand-written GPU kernels, Mixture-of-Experts (MoE) 
 
 ---
 
+## macOS Metal inference
+
+Dense text generation through `llm_core::InferenceEngine` supports Metal on Apple
+silicon and on Intel Macs with Metal-compatible discrete graphics. Install Rust
+and the Xcode Command Line Tools, then build from the repository:
+
+```sh
+./build_macos.sh
+./target/release/examples/gpu_inference
+```
+
+The script runs `cargo build --release --locked -p llm-core --features metal --example gpu_inference`.
+It builds the inference library and device demo without a HIP SDK. Run the
+hardware smoke test to exercise token generation on the selected GPU:
+
+```sh
+cargo test -p llm-core --features metal --test metal_inference -- --ignored --nocapture
+```
+
+`GpuDevice::open_best()` prefers a discrete GPU, such as the Radeon Pro 5300M,
+over an integrated GPU. Set `PHYSLLM_DEVICE` to a zero-based device index in that
+order to select a GPU explicitly. `PHYSLLM_DEVICE=cpu` selects the CPU device
+for callers that use the CPU fallback operations.
+
+Metal accelerates token embeddings, the dense transformer, and output projection.
+Model weights are uploaded when they fit the GPU's memory budget. On discrete
+GPUs such as the Radeon Pro 5300M, the prompt demo verifies that every weight
+tensor is backed by a private Metal buffer in dedicated VRAM before generating.
+On Apple silicon, the demo verifies that every tensor is uploaded to a Metal
+buffer in unified memory. Host copies of weights remain available, and the KV
+cache and token sampling still use host memory. The macOS backend does not cover
+GPT-OSS/MoE, training, or the API server's generation stub.
+
+### Run SmolLM2-135M
+
+Download the base model's `config.json`, `tokenizer.json`, and `model.safetensors`
+from [Hugging Face](https://huggingface.co/HuggingFaceTB/SmolLM2-135M/tree/main)
+into `models/SmolLM2-135M`. Then run a greedy text completion:
+
+```sh
+./build_macos.sh
+./target/release/examples/gpu_inference models/SmolLM2-135M "The capital of France is" 12
+```
+
+The final argument is the maximum number of new tokens. The demo prints the
+selected Metal GPU and the prompt with its continuation.
+
+### Run Qwen2.5-Coder-0.5B-Instruct
+
+Put `config.json`, `tokenizer.json`, and `model.safetensors` from the
+[Qwen checkpoint](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct/tree/main)
+in `models/Qwen2.5-Coder-0.5B-Instruct`. The Metal demo formats the single-turn
+chat prompt and checks all weight and bias buffers before generating.
+
+```sh
+./build_macos.sh
+./target/release/examples/gpu_inference \
+  models/Qwen2.5-Coder-0.5B-Instruct \
+  "Write a Python function square(n) that returns n squared. Reply with only code." 40
+```
+
+### Local web chat
+
+Start PhysLLM Chat from the repository root:
+
+```sh
+cargo run --release --locked -p llm-core --features web-chat --bin physllm-chat
+```
+
+Open [127.0.0.1:3780](http://127.0.0.1:3780) in your browser. The server loads
+Qwen2.5-Coder-0.5B-Instruct once and streams replies from Metal. You can return
+to a saved conversation and continue it, or start a new one with its own history.
+Chats are saved to `.physllm/chats.json` on this Mac. The full transcript stays
+on disk, while the model sees the most recent turns that fit its 2,048-token
+context. To change the port, set `PHYSLLM_CHAT_PORT`.
+
 ## Quick Start (Docker — Fastest)
 
 Serve GPT-OSS-20B in one command:

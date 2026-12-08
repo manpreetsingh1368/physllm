@@ -20,6 +20,8 @@ pub struct ModelConfig {
     pub num_layers:usize,   // e.g. 32
     pub num_heads: usize,   // query heads, e.g. 32
     pub num_kv_heads: usize,   // GQA key/value heads, e.g. 8
+    #[serde(default)]
+    pub qkv_bias: bool,
     pub head_dim: usize,   // hidden_dim / num_heads
     pub max_seq_len:usize,   // context window, e.g. 32768
 
@@ -34,6 +36,9 @@ pub struct ModelConfig {
     pub use_rms_norm: bool,    // true = RMSNorm, false = LayerNorm
 
     // ── Position Embeddings 
+    /// Layout of Q/K channels in a checkpoint. The Metal loader interleaves split pairs.
+    #[serde(default = "default_rope_interleaved")]
+    pub rope_interleaved: bool,
     pub rope_theta:f32,     // e.g. 500000.0 (Llama 3)
     pub rope_scaling:Option<RopeScaling>,
 
@@ -52,6 +57,10 @@ pub struct ModelConfig {
     // ── Inference 
     pub dtype:               DType,
     pub tie_word_embeddings: bool,
+}
+
+fn default_rope_interleaved() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +137,7 @@ impl ModelConfig {
             num_layers:          32,
             num_heads:           32,
             num_kv_heads:        8,
+            qkv_bias:            false,
             head_dim:            128,
             max_seq_len:         32768,
             is_moe:              false,
@@ -136,6 +146,7 @@ impl ModelConfig {
             sliding_window:      None,
             rms_norm_eps:        1e-5,
             use_rms_norm:        true,
+            rope_interleaved:    true,
             rope_theta:          500_000.0,
             rope_scaling:        None,
             bos_token_id:        1,
@@ -195,6 +206,7 @@ impl ModelConfig {
             num_layers:          24,
             num_heads:           64,      // query heads
             num_kv_heads:        8,       // GQA key/value heads
+            qkv_bias:            false,
             head_dim:            64,      // 2880 / 64 ≈ 45 (but head_dim=64 per config)
             max_seq_len:         131072,  // 128K context
             is_moe:              true,
@@ -203,6 +215,7 @@ impl ModelConfig {
             sliding_window:      Some(128), // alternating sliding/full attention
             rms_norm_eps:        1e-5,
             use_rms_norm:        true,
+            rope_interleaved:    true,
             rope_theta:          150_000.0,
             rope_scaling:        Some(RopeScaling {
                 factor:           32.0,
@@ -241,6 +254,7 @@ impl ModelConfig {
             num_layers:          52,
             num_heads:           48,
             num_kv_heads:        8,
+            qkv_bias:            false,
             head_dim:            128,
             max_seq_len:         32768,
             is_moe:              false,
@@ -249,6 +263,7 @@ impl ModelConfig {
             sliding_window:      None,
             rms_norm_eps:        1e-5,
             use_rms_norm:        true,
+            rope_interleaved:    true,
             rope_theta:          500_000.0,
             rope_scaling:        None,
             bos_token_id:        1,

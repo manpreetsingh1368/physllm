@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PhysLLM Chat</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/chat.js"></script>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Conversations">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">P</span><span>PhysLLM</span></div>
+      <button type="button" id="new-chat" class="new-chat"><span aria-hidden="true">＋</span> New chat</button>
+      <h2>Conversations</h2>
+      <nav id="chat-list" aria-label="Saved chats"></nav>
+      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span> <span id="device">Local Metal inference</span></div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <button id="toggle-sidebar" class="icon-button mobile" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle conversations">☰</button>
+        <div class="topbar-model"><span class="model-label">Model</span> Qwen2.5-Coder 0.5B</div>
+        <button id="delete-chat" class="icon-button delete" type="button" aria-label="Delete conversation" title="Delete conversation" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>
+        </button>
+      </header>
+      <div id="thread" class="thread" aria-label="Chat messages">
+        <div id="empty" class="empty">
+          <span class="empty-mark" aria-hidden="true">⌘</span>
+          <h1>What are we building?</h1>
+          <p>Ask a coding question, paste a bug, or work through an idea.</p>
+          <div class="suggestions">
+            <button type="button" data-prompt="Write a Python function square(n) that returns n squared. Reply with only code.">Write a Python function <span aria-hidden="true">↗</span></button>
+            <button type="button" data-prompt="Explain when to use a Rust Result instead of Option. Give a small example.">Understand Rust errors <span aria-hidden="true">↗</span></button>
+          </div>
+        </div>
+        <div id="messages" class="messages"></div>
+      </div>
+      <div class="composer-area">
+        <div id="notice" role="status" aria-live="polite" hidden></div>
+        <form id="composer">
+          <label class="sr-only" for="prompt">Message</label>
+          <textarea id="prompt" rows="1" placeholder="Message PhysLLM…" required></textarea>
+          <button id="send" type="submit" aria-label="Send message" title="Send message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+        </form>
+        <div class="composer-footer"><span>Chats are saved on this Mac</span><span>Shift + Enter for a new line</span></div>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

@@ -13,6 +13,9 @@ ndarray.workspace     = true
 rayon.workspace       = true
 parking_lot.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+metal-backend = { path = "../metal-backend", optional = true }
+
 [build-dependencies]
 bindgen = { version = "0.69", default-features = false, features = ["runtime"] }
 
@@ -21,3 +24,4 @@ default  = ["cpu-only"]
 rocm     = []
 cuda     = []
 cpu-only = []
+metal    = ["dep:metal-backend"]
