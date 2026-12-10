@@ -65,7 +65,7 @@ h1 { margin: 18px 0 8px; font-size: clamp(29px, 5vw, 46px); line-height: 1.1; le
 .code pre { margin: 0; padding: 13px; overflow-x: auto; font-size: 13px; line-height: 1.5; }
 code { font-family: "SFMono-Regular", Consolas, monospace; }
 .composer-area { width: min(100%, 785px); margin: 0 auto; padding: 8px 25px 16px; }
-#composer { display: flex; align-items: end; gap: 10px; border: 1px solid #bccdc0; border-radius: 16px; background: var(--surface); padding: 9px; box-shadow: 0 8px 28px #1628200b; }
+#composer { display: grid; gap: 8px; border: 1px solid #bccdc0; border-radius: 16px; background: var(--surface); padding: 9px; box-shadow: 0 8px 28px #1628200b; }
 #prompt { width: 100%; min-height: 39px; max-height: 160px; resize: none; border: 0; background: transparent; color: var(--ink); padding: 8px; line-height: 1.4; }
 #prompt:focus-visible { outline: none; }
 #composer:focus-within { border-color: #5c9876; }
@@ -83,3 +83,22 @@ code { font-family: "SFMono-Regular", Consolas, monospace; }
   .topbar, .composer-area, .messages, .empty { padding-left: 15px; padding-right: 15px; }
   .composer-footer span:last-child { display: none; }
 }
+
+
+.composer-input { display: flex; align-items: end; gap: 10px; }
+.composer-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.composer-tools button, .file-list button {
+  background: var(--paper); color: var(--green); border: 1px solid var(--line);
+  border-radius: 7px; padding: 5px 8px; font-size: 13px;
+}
+.composer-tools button[aria-expanded="true"] { background: #e3eddf; border-color: #658d77; }
+.file-list { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 0; list-style: none; }
+.file-list li { overflow-wrap: anywhere; max-width: 100%; font-size: 13px; }
+.file-list button { margin-left: 5px; }
+#search-options { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+#queries { resize: vertical; max-height: 90px; border: 1px solid var(--line); border-radius: 7px; padding: 6px; }
+.message.user details { margin-top: 8px; }
+.message.user pre { max-width: 100%; max-height: 180px; overflow: auto; white-space: pre; }
+.message.assistant h3 { font-size: 13px; margin-bottom: 0; }
+.sources { margin-top: 3px; padding-left: 26px; font-size: 13px; }
+.sources a, .prose a { color: var(--green); }

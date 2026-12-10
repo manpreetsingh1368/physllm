@@ -238,7 +238,8 @@ impl SearchRouter {
                         Ok(mut r) => { sources_used.push("brave".into()); all_results.append(&mut r); }
                         Err(e)   => warn!("Brave: {e}"),
                     }
-                } else {
+                }
+                if all_results.is_empty() {
                     let ddg = DuckDuckGoBackend::new(self.client.clone());
                     match ddg.search(query, self.config.max_results).await {
                         Ok(mut r) => { sources_used.push("duckduckgo".into()); all_results.append(&mut r); }

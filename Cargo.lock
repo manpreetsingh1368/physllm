@@ -2090,6 +2090,7 @@ dependencies = [
  "bytemuck",
  "dashmap",
  "domain-physics",
+ "futures",
  "half",
  "memmap2",
  "ndarray 0.15.6",

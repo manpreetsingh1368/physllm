@@ -5,6 +5,62 @@ const messages = get("messages");
 let active = null;
 let chats = [];
 let busy = false;
+let files = [];
+let limits;
+const picker = get("source-picker");
+const queries = get("queries");
+const searchOptions = get("search-options");
+
+function renderFiles() {
+  const list = get("draft-files");
+  list.hidden = files.length === 0;
+  list.replaceChildren(...files.map((file, index) => {
+    const item = document.createElement("li");
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "Remove";
+    remove.disabled = busy;
+    remove.setAttribute("aria-label", "Remove " + file.name);
+    remove.addEventListener("click", () => {
+      files.splice(index, 1);
+      renderFiles();
+    });
+    item.append(file.name, remove);
+    return item;
+  }));
+}
+
+get("attach").addEventListener("click", () => picker.click());
+picker.addEventListener("change", () => {
+  const selected = Array.from(picker.files);
+  picker.value = "";
+  if (selected.length === 0) return;
+  run(async () => {
+    const total = files.reduce((sum, file) => sum + file.bytes, 0)
+      + selected.reduce((sum, file) => sum + file.size, 0);
+    if (files.length + selected.length > limits.maxFiles || total > limits.maxFileBytes) {
+      throw new Error(`Attach up to ${limits.maxFiles} files totaling ${limits.maxFileBytes} bytes.`);
+    }
+    const additions = await Promise.all(selected.map(async file => {
+      let text;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+      } catch {
+        throw new Error(file.name + " could not be read as UTF-8 text.");
+      }
+      if (text.includes("\0")) throw new Error(file.name + " is not a text file.");
+      return { name: file.name, text, bytes: file.size };
+    }));
+    files.push(...additions);
+    notice();
+  });
+});
+
+get("toggle-search").addEventListener("click", () => {
+  searchOptions.hidden = !searchOptions.hidden;
+  get("toggle-search").setAttribute("aria-expanded", String(!searchOptions.hidden));
+  if (!searchOptions.hidden) queries.focus();
+});
 
 async function request(path, options) {
   const response = await fetch(path, options);
@@ -28,6 +84,10 @@ function toggleBusy(value) {
   get("new-chat").disabled = busy;
   get("delete-chat").disabled = busy;
   get("send").disabled = busy;
+  get("attach").disabled = busy || !limits;
+  get("toggle-search").disabled = busy;
+  queries.disabled = busy;
+  renderFiles();
   get("composer").setAttribute("aria-busy", String(busy));
   renderSidebar();
 }
@@ -67,7 +127,43 @@ function copyButton(label, text, className = "") {
   return button;
 }
 
-function renderReply(element, text) {
+function downloadButton(text, language) {
+  const extensions = {
+    bash: "sh", c: "c", cpp: "cpp", css: "css", diff: "patch", go: "go", html: "html",
+    java: "java", javascript: "js", json: "json", python: "py", rust: "rs",
+    sql: "sql", typescript: "ts", yaml: "yaml"
+  };
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Download";
+  button.addEventListener("click", () => {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "snippet." + (Object.hasOwn(extensions, language) ? extensions[language] : "txt");
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  return button;
+}
+
+function sourceLink(source, label) {
+  try {
+    const url = new URL(source?.url);
+    if (!["https:", "http:"].includes(url.protocol)) return null;
+    const link = document.createElement("a");
+    link.href = url.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = label || source.title || url.hostname;
+    if (label) link.title = source.title || url.hostname;
+    return link;
+  } catch {
+    return null;
+  }
+}
+
+function renderReply(element, text, sources = []) {
   const fragment = document.createDocumentFragment();
   const fence = String.fromCharCode(96).repeat(3);
   const sections = text.split(fence);
@@ -76,7 +172,11 @@ function renderReply(element, text) {
     if (index % 2 === 0) {
       const prose = document.createElement("div");
       prose.className = "prose";
-      prose.textContent = section.trim();
+      for (const part of section.trim().split(/(\[\d+\])/g)) {
+        const reference = /^\[(\d+)\]$/.exec(part);
+        const link = reference && sourceLink(sources[Number(reference[1]) - 1], part);
+        prose.append(link || part);
+      }
       fragment.append(prose);
     } else {
       const newline = section.indexOf("\n");
@@ -87,7 +187,9 @@ function renderReply(element, text) {
       const bar = document.createElement("header");
       const name = document.createElement("span");
       name.textContent = language || "Code";
-      bar.append(name, copyButton("Copy code", code));
+      const actions = document.createElement("div");
+      actions.append(copyButton("Copy code", code), downloadButton(code, language));
+      bar.append(name, actions);
       const pre = document.createElement("pre");
       const content = document.createElement("code");
       content.textContent = code;
@@ -99,10 +201,19 @@ function renderReply(element, text) {
   element.replaceChildren(fragment);
 }
 
-function appendTurn(text, reply = null) {
+function appendTurn(text, reply = null, attachments = [], sources = []) {
   const user = document.createElement("div");
   user.className = "message user";
   user.textContent = text;
+  for (const file of attachments) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.textContent = file.name;
+    const preview = document.createElement("pre");
+    preview.textContent = file.text;
+    details.append(summary, preview);
+    user.append(details);
+  }
   const assistant = document.createElement("article");
   assistant.className = "message assistant";
   const label = document.createElement("h2");
@@ -111,10 +222,23 @@ function appendTurn(text, reply = null) {
   if (reply === null) {
     content.textContent = "Preparing reply…";
   } else {
-    renderReply(content, reply);
+    renderReply(content, reply, sources);
   }
   assistant.append(label, content);
   if (reply !== null) assistant.append(copyButton("Copy reply", reply, "copy-reply"));
+  if (sources.length) {
+    const list = document.createElement("ol");
+    list.className = "sources";
+    list.setAttribute("aria-label", "Web sources");
+    const heading = document.createElement("h3");
+    heading.textContent = "Sources";
+    for (const source of sources) {
+      const item = document.createElement("li");
+      item.append(sourceLink(source) || source.title || "Source unavailable");
+      list.append(item);
+    }
+    assistant.append(heading, list);
+  }
   messages.append(user, assistant);
   return content;
 }
@@ -124,7 +248,7 @@ function setActive(chat) {
   if (chat) localStorage.setItem("physllm.activeChat", chat.id);
   else localStorage.removeItem("physllm.activeChat");
   messages.replaceChildren();
-  for (const turn of chat?.turns ?? []) appendTurn(turn.user, turn.assistant);
+  for (const turn of chat?.turns ?? []) appendTurn(turn.user, turn.assistant, turn.files, turn.sources);
   get("empty").hidden = Boolean(chat?.turns.length);
   get("delete-chat").hidden = !chat;
   renderSidebar();
@@ -158,11 +282,11 @@ async function run(action) {
   finally { toggleBusy(false); }
 }
 
-async function streamReply(chat, text, element) {
+async function streamReply(chat, text, files, research, element) {
   const response = await request("/api/chats/" + chat.id + "/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, files, queries: research }),
   });
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -234,16 +358,26 @@ get("composer").addEventListener("submit", event => {
   event.preventDefault();
   const text = prompt.value.trim();
   if (!text) return;
+  const research = searchOptions.hidden ? [] : [...new Set(queries.value.split("\n").map(line => line.trim()).filter(Boolean))];
+  if (!searchOptions.hidden && (research.length === 0 || research.length > 3)) {
+    notice("Enter one to three search queries.", true);
+    queries.focus();
+    return;
+  }
   run(async () => {
     const chat = active ?? await createChat();
     prompt.value = "";
     resizeComposer();
     get("empty").hidden = true;
-    const content = appendTurn(text);
+    const content = appendTurn(text, null, files);
     thread.scrollTop = thread.scrollHeight;
-    notice("Generating on this Mac…");
+    notice(research.length ? "Searching the web and preparing a reply…" : "Generating reply…");
     try {
-      await streamReply(chat, text, content);
+      await streamReply(chat, text, files.map(({ name, text }) => ({ name, text })), research, content);
+      files = [];
+      queries.value = "";
+      searchOptions.hidden = true;
+      get("toggle-search").setAttribute("aria-expanded", "false");
       setActive(await json("/api/chats/" + chat.id));
       await refresh();
     } catch (error) {
@@ -259,7 +393,9 @@ get("composer").addEventListener("submit", event => {
 
 run(async () => {
   const [device] = await Promise.all([json("/api/device"), refresh()]);
+  limits = device;
   get("device").textContent = device.device;
+  get("model").textContent = device.model;
   const saved = localStorage.getItem("physllm.activeChat");
   const selected = chats.find(chat => chat.id === saved) ?? chats[0];
   if (selected) setActive(await json("/api/chats/" + selected.id));

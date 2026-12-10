@@ -362,7 +362,7 @@ impl DuckDuckGoBackend {
             for topic in topics.iter().take(4) {
                 if let Some(text) = topic["Text"].as_str() {
                     results.push(SearchResult {
-                        title:    text[..text.len().min(80)].to_string(),
+                        title:    text.chars().take(80).collect(),
                         url:      topic["FirstURL"].as_str().unwrap_or("").to_string(),
                         snippet:  text.to_string(),
                         full_text: None,

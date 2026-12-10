@@ -14,12 +14,12 @@
       <button type="button" id="new-chat" class="new-chat"><span aria-hidden="true">＋</span> New chat</button>
       <h2>Conversations</h2>
       <nav id="chat-list" aria-label="Saved chats"></nav>
-      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span> <span id="device">Local Metal inference</span></div>
+      <div class="sidebar-footer"><span class="status-dot" aria-hidden="true"></span> <span id="device">Connecting to inference…</span></div>
     </aside>
     <main>
       <header class="topbar">
         <button id="toggle-sidebar" class="icon-button mobile" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Toggle conversations">☰</button>
-        <div class="topbar-model"><span class="model-label">Model</span> Qwen2.5-Coder 0.5B</div>
+        <div class="topbar-model"><span class="model-label">Model</span> <span id="model"></span></div>
         <button id="delete-chat" class="icon-button delete" type="button" aria-label="Delete conversation" title="Delete conversation" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5"/></svg>
         </button>
@@ -31,7 +31,9 @@
           <p>Ask a coding question, paste a bug, or work through an idea.</p>
           <div class="suggestions">
             <button type="button" data-prompt="Write a Python function square(n) that returns n squared. Reply with only code.">Write a Python function <span aria-hidden="true">↗</span></button>
-            <button type="button" data-prompt="Explain when to use a Rust Result instead of Option. Give a small example.">Understand Rust errors <span aria-hidden="true">↗</span></button>
+            <button type="button" data-prompt="Review the attached code. Prioritize correctness bugs, give file and line references where possible, and suggest a minimal fix.">Review code</button>
+            <button type="button" data-prompt="Write focused tests for the attached code. Include the expected behavior, edge cases, and commands to run the tests.">Write tests</button>
+            <button type="button" data-prompt="Find the cause of the bug in the attached source and logs. Explain how to reproduce it and give a minimal fix.">Debug an issue</button>
           </div>
         </div>
         <div id="messages" class="messages"></div>
@@ -39,11 +41,24 @@
       <div class="composer-area">
         <div id="notice" role="status" aria-live="polite" hidden></div>
         <form id="composer">
+          <div class="composer-tools">
+            <button type="button" id="attach" disabled>Attach source</button>
+            <input type="file" id="source-picker" multiple hidden>
+            <button type="button" id="toggle-search" aria-expanded="false" aria-controls="search-options">Web search</button>
+          </div>
+          <ul id="draft-files" class="file-list" aria-label="Attached source files" hidden></ul>
+          <div id="search-options" hidden>
+            <label for="queries">Search queries</label>
+            <textarea id="queries" rows="2" placeholder="Up to 3 queries, one per line"></textarea>
+            <small>Only these queries are sent to search providers.</small>
+          </div>
+          <div class="composer-input">
           <label class="sr-only" for="prompt">Message</label>
           <textarea id="prompt" rows="1" placeholder="Message PhysLLM…" required></textarea>
           <button id="send" type="submit" aria-label="Send message" title="Send message"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+          </div>
         </form>
-        <div class="composer-footer"><span>Chats are saved on this Mac</span><span>Shift + Enter for a new line</span></div>
+        <div class="composer-footer"><span>Chats and attachments are saved on the host</span><span>Shift + Enter for a new line</span></div>
       </div>
     </main>
   </div>

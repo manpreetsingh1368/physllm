@@ -31,6 +31,7 @@ tokenizers = "0.15"
 
 axum = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
 
 [[bin]]
 name = "physllm-chat"
@@ -40,4 +41,4 @@ required-features = ["web-chat"]
 [features]
 rocm = ["rocm-backend/rocm"]
 metal = ["rocm-backend/metal"]
-web-chat = ["metal", "dep:axum", "dep:tokio-stream"]
+web-chat = ["metal", "dep:axum", "dep:tokio-stream", "dep:web-search", "dep:futures"]

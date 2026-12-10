@@ -8,7 +8,7 @@ GPU-accelerated LLM inference engine built from scratch in Rust with custom HIP 
 
 A custom LLM runtime with 20 hand-written GPU kernels, Mixture-of-Experts (MoE) support, and an OpenAI-compatible API. Built for AMD MI300X. GPU support depends on your backend and hardware.
 
-**Tested on:** AMD Instinct MI300X (196GB VRAM) — Ubuntu 24.04 — ROCm 7.2
+**Tested on:** AMD Instinct MI300X (196GB VRAM) — Ubuntu 24.04 — ROCm 10
 
 ---
 
@@ -75,10 +75,12 @@ chat prompt and checks all weight and bias buffers before generating.
 
 ### Local web chat
 
-Start PhysLLM Chat from the repository root:
+Start PhysLLM Chat from the repository root. To configure API keys, copy
+`.env.example` to `.env` if needed, uncomment the keys you use, and set their values.
+The launcher loads `.env` and Git ignores it.
 
 ```sh
-cargo run --release --locked -p llm-core --features web-chat --bin physllm-chat
+./scripts/run_chat.sh
 ```
 
 Open [127.0.0.1:3780](http://127.0.0.1:3780) in your browser. The server loads
@@ -86,7 +88,14 @@ Qwen2.5-Coder-0.5B-Instruct once and streams replies from Metal. You can return
 to a saved conversation and continue it, or start a new one with its own history.
 Chats are saved to `.physllm/chats.json` on this Mac. The full transcript stays
 on disk, while the model sees the most recent turns that fit its 2,048-token
-context. To change the port, set `PHYSLLM_CHAT_PORT`.
+context. To change the port, set `PHYSLLM_CHAT_PORT`. Set
+`PHYSLLM_CHAT_CONTEXT=4096` before launch for more room for source files.
+
+- **Coding.** Attach up to six UTF-8 source or log files totaling 16,000 bytes per message. Use the review, debug, or test prompts as a starting point. Code blocks in replies can be copied or downloaded. Attachments are saved with the conversation.
+- **Web research.** Select **Web search**, enter up to three queries on separate lines, and send your question. PhysLLM searches in parallel, deduplicates results, and gives the model up to four excerpts. The reply displays the numbered source links. Set `BRAVE_API_KEY` before launching for general web results. Without a key, general queries use DuckDuckGo Instant Answers, which has limited coverage. Scientific queries can use the repository’s specialized providers. Only the entered search queries are sent to providers.
+
+These controls are part of PhysLLM Chat. The GPT-OSS-120B Docker setup below
+uses a separate Open WebUI instance.
 
 ## Quick Start (Docker — Fastest)
 
@@ -189,7 +198,43 @@ ssh -N -L 127.0.0.1:3780:127.0.0.1:3780 user@rocm-host
 
 Open [http://127.0.0.1:3780](http://127.0.0.1:3780) and select `openai/gpt-oss-120b`. The trial UI uses SSH for access and has web login disabled. Both server ports bind to loopback.
 
-To pause the trial and free GPU memory, run `docker stop physllm-gptoss-webui physllm-gptoss120b` on the server. The Open WebUI data volume keeps chat history between launches.
+To pause the trial and free GPU memory, run
+`docker stop physllm-gptoss-webui physllm-gptoss120b physllm-gptoss-docling` on
+the server. The Open WebUI data volume keeps chat history between launches.
+
+#### Brave Search credentials
+
+For Docker, put `BRAVE_API_KEY` in a private `.env` file in the directory on the
+Linux host where you run the launcher. A launcher streamed over SSH starts in
+the remote user's home directory by default. The launcher uses the key to
+configure Brave when creating the Open WebUI container. If Open WebUI already
+has saved search settings, update the provider under **Admin Settings → Web
+Search**.
+
+#### PDF uploads and OCR
+
+The launcher runs Docling on the host CPU. It extracts native text and code,
+reads text in scanned regions, and adds generated descriptions for detected
+pictures before Open WebUI indexes the document. GPT-OSS-120B receives the
+extracted text. The first launch downloads the code and picture models into a named Docker volume. Upload the PDF again after enabling Docling so that Open WebUI
+reprocesses it. Review OCR output before using copied code from a scan, especially
+indentation and punctuation. Picture descriptions are approximate.
+
+For scans in a specific language, install the matching [Tesseract language
+packs](https://github.com/tesseract-ocr/tessdata_fast) with `osd.traineddata` in
+a directory on the server. This example configures French and English:
+
+```bash
+export PHYSLLM_OCR_DATA_DIR="$HOME/tessdata"
+export PHYSLLM_DOCLING_PARAMS='{"do_ocr":true,"ocr_preset":"tesseract","ocr_lang":["fra","eng"],"do_code_enrichment":true,"do_table_structure":true,"do_picture_description":true,"picture_description_area_threshold":0.005,"image_export_mode":"placeholder"}'
+./scripts/serve_gpt_oss_120b.sh
+```
+
+If the containers already exist, recreate the web UI and Docling containers to
+apply new environment settings. Saved Open WebUI settings take precedence over
+environment defaults. In **Settings → Documents**, select Docling and use
+`http://physllm-gptoss-docling:5001` if the existing web UI has a saved extraction
+configuration. OCR coverage depends on installed language packs and scan quality.
 
 ### GPT-OSS-20B (Recommended)
 
