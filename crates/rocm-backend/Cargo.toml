@@ -25,3 +25,7 @@ rocm     = []
 cuda     = []
 cpu-only = []
 metal    = ["dep:metal-backend"]
+
+[[example]]
+name = "test_attention"
+required-features = ["rocm"]

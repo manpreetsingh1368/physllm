@@ -7,6 +7,15 @@ __global__ void softmax_sample_kernel(
 ) {
     if (threadIdx.x != 0) return;
 
+    if (temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] >= logits[best]) best = i;
+        }
+        *output_token = best;
+        return;
+    }
+
     // Apply temperature
     for (int i = 0; i < vocab_size; i++)
         logits[i] /= temperature;

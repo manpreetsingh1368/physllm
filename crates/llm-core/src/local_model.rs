@@ -118,10 +118,11 @@ impl LocalCheckpoint {
         let qwen = self.qwen;
         let device = Arc::new(GpuDevice::open_best()?);
         ensure!(
-            device.is_metal(),
-            "no Metal GPU available; build with ./build_macos.sh"
+            device.is_metal() || device.is_rocm(),
+            "no supported GPU available; build with ./build_macos.sh or ./build_amd.sh"
         );
-        eprintln!("Device: {} (Metal)", device.props.name);
+        let backend = if device.is_metal() { "Metal" } else { "ROCm" };
+        eprintln!("Device: {} ({backend})", device.props.name);
         let config = ModelConfig {
             vocab_size: source.vocab_size,
             domain_vocab_offset: source.vocab_size,
@@ -145,6 +146,9 @@ impl LocalCheckpoint {
 
         let weights = load_weights(&config, &self.directory, &device)?;
         let engine = InferenceEngine::new(device, config, weights)?;
+        if !engine.device.is_metal() {
+            return Ok(engine);
+        }
         let storage = engine
             .initial_metal_weight_storage()
             .context("Metal weight upload unavailable")?;

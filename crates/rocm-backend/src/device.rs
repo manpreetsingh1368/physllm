@@ -37,6 +37,8 @@ pub struct MetalWeightStorage {
 pub struct GpuDevice {
     pub props:   GpuProperties,
     stream:      Arc<Mutex<RawStream>>,
+    #[cfg(feature = "rocm")]
+    blas: Mutex<Option<HipBlasHandle>>,
     #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
     pub(crate) metal: Option<crate::metal_ops::MetalKernels>,
 }
@@ -46,6 +48,21 @@ pub struct GpuDevice {
 struct RawStream(*mut std::ffi::c_void);
 unsafe impl Send for RawStream {}
 unsafe impl Sync for RawStream {}
+
+#[cfg(feature = "rocm")]
+#[derive(Debug)]
+struct HipBlasHandle(crate::hipblas_ffi::hipblasHandle_t);
+
+// The handle is accessed under the device mutex.
+#[cfg(feature = "rocm")]
+unsafe impl Send for HipBlasHandle {}
+
+#[cfg(feature = "rocm")]
+impl Drop for HipBlasHandle {
+    fn drop(&mut self) {
+        unsafe { crate::hipblas_ffi::hipblasDestroy(self.0); }
+    }
+}
 
 impl GpuDevice {
     /// Open the preferred accelerator, or fall back to CPU if none is available.
@@ -80,7 +97,9 @@ impl GpuDevice {
                 }
 
                 let mut props: hipDeviceProp_tR0600 = std::mem::zeroed();
-                hipGetDevicePropertiesR0600(&mut props, idx);
+                check_status(hipGetDevicePropertiesR0600(&mut props, idx) as i32,
+                    "hipGetDeviceProperties")?;
+                let free_bytes = crate::memory::query_free_vram()?;
 
                 let name = std::ffi::CStr::from_ptr(props.name.as_ptr())
                     .to_string_lossy()
@@ -99,7 +118,22 @@ impl GpuDevice {
 
                 // Create a HIP stream
                 let mut stream: hipStream_t = std::ptr::null_mut();
-                hipStreamCreate(&mut stream);
+                check_status(hipStreamCreate(&mut stream) as i32, "hipStreamCreate")?;
+                let blas = (|| {
+                    use crate::hipblas_ffi::*;
+                    let mut handle = std::ptr::null_mut();
+                    check_status(hipblasCreate(&mut handle), "hipblasCreate")?;
+                    let blas = HipBlasHandle(handle);
+                    check_status(hipblasSetStream(handle, stream.cast()), "hipblasSetStream")?;
+                    Ok(blas)
+                })();
+                let blas = match blas {
+                    Ok(blas) => blas,
+                    Err(err) => {
+                        hipStreamDestroy(stream);
+                        return Err(err);
+                    }
+                };
 
                 Ok(GpuDevice {
                     props: GpuProperties {
@@ -107,13 +141,14 @@ impl GpuDevice {
                         name,
                         gfx_arch:      arch,
                         vram_total_mb: props.totalGlobalMem / (1024 * 1024),
-                        vram_free_mb:  0, // updated via memory::query_free()
+                        vram_free_mb:  free_bytes / (1024 * 1024),
                         compute_units: props.multiProcessorCount as u32,
                         wavefront_size: props.warpSize as u32,
                         max_workgroup: props.maxThreadsPerBlock as u32,
                         rocm_version: detect_rocm_version(),
                     },
-                    stream: Arc::new(Mutex::new(RawStream(stream as *mut _))),
+                    stream: Arc::new(Mutex::new(RawStream(stream.cast()))),
+                    blas: Mutex::new(Some(blas)),
                 })
             }
         }
@@ -160,6 +195,10 @@ impl GpuDevice {
         }
     }
 
+    pub fn is_rocm(&self) -> bool {
+        cfg!(feature = "rocm")
+    }
+
     pub fn is_metal(&self) -> bool {
         #[cfg(all(target_os = "macos", feature = "metal", not(any(feature = "rocm", feature = "cuda"))))]
         {
@@ -188,13 +227,23 @@ impl GpuDevice {
         #[cfg(feature = "rocm")]
         unsafe {
             use crate::hip_ffi::*;
+            let launch_status = hipGetLastError();
             let stream = self.stream.lock();
-            let err = hipStreamSynchronize(stream.0 as hipStream_t);
-            if err != 0 {
-                return Err(BackendError::Hip { code: err as i32, msg: "hipStreamSynchronize".into() });
-            }
+            let stream_status = hipStreamSynchronize(stream.0 as hipStream_t);
+            check_status(launch_status as i32, "HIP kernel launch")?;
+            check_status(stream_status as i32, "hipStreamSynchronize")?;
         }
         Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(crate) fn with_blas(
+        &self,
+        operation: impl FnOnce(crate::hipblas_ffi::hipblasHandle_t) -> Result<()>,
+    ) -> Result<()> {
+        let blas = self.blas.lock();
+        operation(blas.as_ref().expect("live device has a hipBLAS handle").0)?;
+        self.synchronise()
     }
 
     /// Raw HIP stream pointer (for kernel launch helpers).
@@ -208,6 +257,7 @@ impl Drop for GpuDevice {
         #[cfg(feature = "rocm")]
         unsafe {
             use crate::hip_ffi::*;
+            drop(self.blas.get_mut().take());
             let s = self.stream.lock();
             if !s.0.is_null() {
                 hipStreamDestroy(s.0 as _);
@@ -216,9 +266,25 @@ impl Drop for GpuDevice {
     }
 }
 
+#[cfg(feature = "rocm")]
 fn detect_rocm_version() -> String {
-    std::fs::read_to_string("/opt/rocm/.info/version")
-        .or_else(|_| std::fs::read_to_string("/opt/rocm/version.txt"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".into())
+    if let Some(version) = option_env!("PHYSLLM_ROCM_VERSION") {
+        return version.into();
+    }
+    let mut runtime = 0;
+    let status = unsafe { crate::hip_ffi::hipRuntimeGetVersion(&mut runtime) };
+    if status == 0 {
+        format!("HIP runtime {runtime}")
+    } else {
+        "unknown".into()
+    }
+}
+
+#[cfg(feature = "rocm")]
+fn check_status(code: i32, operation: &str) -> Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(BackendError::Hip { code, msg: operation.into() })
+    }
 }

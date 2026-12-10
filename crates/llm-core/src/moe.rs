@@ -217,7 +217,7 @@ impl MoEInferenceEngine {
 
         // 5. Flash Attention v2
         let mut attn_out = DeviceTensor::alloc(
-            &[1, cfg.num_heads, 1, cfg.head_dim]
+            &[1, cfg.num_heads * cfg.head_dim]
         ).map_err(|e| LlmError::Backend(e))?;
         flash_attention_v2(
             &self.device,

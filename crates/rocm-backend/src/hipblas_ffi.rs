@@ -14,6 +14,7 @@ pub const HIPBLAS_STATUS_SUCCESS: hipblasStatus_t = 0;
 
 extern "C" {
     pub fn hipblasCreate(handle: *mut hipblasHandle_t) -> hipblasStatus_t;
+    pub fn hipblasSetStream(handle: hipblasHandle_t, stream: *mut std::ffi::c_void) -> hipblasStatus_t;
     pub fn hipblasDestroy(handle: hipblasHandle_t) -> hipblasStatus_t;
     
     pub fn hipblasHgemm(

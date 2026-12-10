@@ -38,5 +38,6 @@ path = "src/bin/physllm-chat/main.rs"
 required-features = ["web-chat"]
 
 [features]
+rocm = ["rocm-backend/rocm"]
 metal = ["rocm-backend/metal"]
 web-chat = ["metal", "dep:axum", "dep:tokio-stream"]

@@ -6,7 +6,7 @@ GPU-accelerated LLM inference engine built from scratch in Rust with custom HIP 
 
 ## What Is This
 
-A custom LLM runtime with 20 hand-written GPU kernels, Mixture-of-Experts (MoE) support, and an OpenAI-compatible API. Built for AMD MI300X but works on any ROCm or CUDA GPU.
+A custom LLM runtime with 20 hand-written GPU kernels, Mixture-of-Experts (MoE) support, and an OpenAI-compatible API. Built for AMD MI300X. GPU support depends on your backend and hardware.
 
 **Tested on:** AMD Instinct MI300X (196GB VRAM) — Ubuntu 24.04 — ROCm 7.2
 
@@ -124,111 +124,43 @@ That's it. You have a 20B parameter AI running on your GPU.
 
 ## Build From Source
 
-### Requirements
+### AMD GPU on Linux
 
-- **OS:** Ubuntu 22.04+ (tested on 24.04)
-- **GPU:** AMD Instinct (MI300X/MI250X) or NVIDIA (A100/H100/RTX)
-- **ROCm:** 6.0+ (AMD) or CUDA 12+ with HIP (NVIDIA)
-- **Rust:** 1.75+
-- **System packages:** `build-essential pkg-config libhdf5-dev libssl-dev libonig-dev`
-
-### Step 1: Install Dependencies
-
-```bash
-# System packages
-sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libhdf5-dev libssl-dev libonig-dev git
-
-# Rust
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source $HOME/.cargo/env
-
-# ROCm environment
-export ROCM_PATH=/opt/rocm
-export HIP_PATH=/opt/rocm/hip
-export PATH=$ROCM_PATH/bin:$PATH
-export LD_LIBRARY_PATH=$ROCM_PATH/lib:$LD_LIBRARY_PATH
-```
-
-### Step 2: Clone and Build
+Install AMD ROCm 10.2.0 with the HIP compiler and hipBLAS development libraries. Check your GPU and Linux distribution against the [AMD compatibility matrix](https://rocm.docs.amd.com/en/docs-10.2.0/compatibility/compatibility-matrix.html). Install stable Rust, a C/C++ toolchain, pkg-config, and libclang for Rust bindings.
 
 ```bash
 git clone https://github.com/manpreetsingh1368/physllm.git
 cd physllm
 
-# Build GPU backend (compiles 20 HIP kernels)
-cargo build --release --features rocm -p rocm-backend
+export ROCM_PATH=/opt/rocm
+export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# Build LLM core
-cargo build --release -p llm-core
+# Optional. Compile for one GPU to shorten the build (gfx942 is MI300X).
+# export PHYSLLM_GPU_ARCHS=gfx942
+
+./build_amd.sh
+./scripts/setup_rocm.sh
+cargo run --release --locked -p llm-core --features rocm --example gpu_inference
 ```
 
-### Step 3: Test GPU
+The setup script checks GPU discovery, FP16 matrix multiplication, and causal grouped-query attention with KV cache updates. It uses the installed SDK without editing your Cargo configuration. For a custom SDK prefix, set `ROCM_PATH`. If the ROCm shared libraries live outside that prefix's `lib` or `lib64`, set `ROCM_LIB_DIR` and put it on `LD_LIBRARY_PATH`.
+
+By default, the build targets `gfx90a,gfx942,gfx950,gfx1100,gfx1200,gfx1201`. Use a comma-separated `PHYSLLM_GPU_ARCHS` list to select other targets supported by your SDK. On the AMD host, `"$ROCM_PATH/bin/rocminfo"` lists the GPU target.
+
+To run local dense inference, pass a checkpoint directory and a prompt to the same example.
 
 ```bash
-# Detect GPU
-cargo run --release --features rocm -p rocm-backend --example test_gpu
-
-# Test matrix multiply
-cargo run --release --features rocm -p rocm-backend --example test_matmul
-
-# Show model configs
-cargo run --release -p llm-core --example gpu_inference
+cargo run --release --locked -p llm-core --features rocm --example gpu_inference -- \
+  models/Qwen2.5-Coder-0.5B-Instruct "Write a Python function that adds two numbers." 24
 ```
 
-Expected output:
-```
-✓ GPU detected!
-  Device:  AMD Instinct MI300X VF
-  VRAM:    196288 MB total
-  CUs:     304
-✓ ROCm backend working!
-```
-
-### Build Scripts (Alternative)
+### Other builds
 
 ```bash
-./build_amd.sh      # AMD GPUs
-./build_nvidia.sh   # NVIDIA GPUs
-./build_cpu.sh      # CPU only (no GPU acceleration)
+./build_macos.sh    # Metal on macOS
+./build_nvidia.sh   # NVIDIA GPUs with CUDA and HIP for NVIDIA
+./build_cpu.sh      # CPU-only build
 ```
-
-### Manual Kernel Compilation
-
-If the automatic build fails, compile kernels manually:
-
-```bash
-cd kernels
-
-# Check your GPU architecture
-rocminfo | grep "Name:" | grep gfx    # AMD
-nvidia-smi                             # NVIDIA
-
-# Compile all kernels (example: MI300X = gfx942)
-for kernel in *.hip; do
-    name=$(basename "$kernel" .hip)
-    /opt/rocm/bin/hipcc --offload-arch=gfx942 -O3 -fPIC --rocm-path=/opt/rocm -c "$kernel" -o "${name}.o"
-    echo "  ✓ $name"
-done
-
-# Create static library
-ar rcs libphysllm_kernels.a *.o
-
-# Copy to build output
-cp libphysllm_kernels.a ../target/release/build/rocm-backend-*/out/
-```
-
-GPU architecture flags:
-
-| GPU | Flag |
-|-----|------|
-| AMD MI300X | `--offload-arch=gfx942` |
-| AMD MI250X | `--offload-arch=gfx90a` |
-| AMD RX 7900 XTX | `--offload-arch=gfx1100` |
-| NVIDIA H100 | `--offload-arch=sm_90` |
-| NVIDIA A100 | `--offload-arch=sm_80` |
-| NVIDIA RTX 4090 | `--offload-arch=sm_89` |
-| NVIDIA RTX 3090 | `--offload-arch=sm_86` |
 
 ---
 
@@ -488,23 +420,13 @@ Benchmarked on AMD Instinct MI300X (196GB VRAM):
 
 ## Troubleshooting
 
-### "hipcc: command not found"
-```bash
-export PATH=/opt/rocm/bin:$PATH
-```
+### Missing ROCm compiler or libraries
 
-### "cannot find HIP runtime"
-```bash
-hipcc --rocm-path=/opt/rocm --offload-arch=gfx942 -c kernel.hip -o kernel.o
-```
-
-### "hipGetDeviceProperties_v2 undefined"
-ROCm 7.x renamed this function. Already fixed in code — uses `hipGetDevicePropertiesR0600`.
+Set `ROCM_PATH` to the SDK prefix that contains `bin/hipcc` and `include/hip`. The build requires the development symlinks `libamdhip64.so` and `libhipblas.so`. Export the library directory in `LD_LIBRARY_PATH` if the built executable cannot find them.
 
 ### Kernel compilation fails
-```bash
-./scripts/compile_kernels.sh
-```
+
+Set `PHYSLLM_GPU_ARCHS` to the target shown by `rocminfo` and rerun `./scripts/compile_kernels.sh`. Cargo reports the failed compiler command.
 
 ### Docker: "libcuda.so not found"
 Use the ROCm Docker image:

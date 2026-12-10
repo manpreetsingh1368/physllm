@@ -85,8 +85,9 @@ fn load_safetensors(
     dir:       &Path,
     device:    &Arc<GpuDevice>,
 ) -> Result<ModelWeights> {
-    if config.qkv_bias && !device.is_metal() {
-        return Err(LlmError::Load("QKV biases require the Metal inference backend".into()));
+    let gpu = device.is_metal() || device.is_rocm();
+    if config.qkv_bias && !gpu {
+        return Err(LlmError::Load("QKV biases require a Metal or ROCm device".into()));
     }
     // Collect all shard paths sorted
     let mut shards: Vec<_> = fs::read_dir(dir)
@@ -121,7 +122,7 @@ fn load_safetensors(
             let data = read_tensor_data(meta, &shards)?;
             // Convert to f16 if needed
             let f16_data: Vec<f16> = match meta.dtype.as_str() {
-                "BF16" if device.is_metal() => crate::inference::bf16_to_f16_vec(&data),
+                "BF16" if gpu => crate::inference::bf16_to_f16_vec(&data),
                 "F16" | "BF16" => {
                     data.chunks_exact(2)
                         .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
@@ -132,7 +133,7 @@ fn load_safetensors(
                         .map(|b| f16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
                         .collect()
                 }
-                other if device.is_metal() => {
+                other if gpu => {
                     return Err(LlmError::Load(format!("unsupported dtype {other} for {name}")));
                 }
                 other => {
@@ -152,7 +153,7 @@ fn load_safetensors(
                 };
                 return Ok(DeviceTensor::from_slice(&transposed, expected_shape)?);
             }
-            if device.is_metal() && (meta.shape != expected_shape
+            if gpu && (meta.shape != expected_shape
                 || f16_data.len() != expected_shape.iter().product::<usize>()) {
                 return Err(LlmError::Load(format!("unexpected shape for tensor {name}")));
             }
@@ -164,7 +165,7 @@ fn load_safetensors(
             }
             DeviceTensor::from_slice(&f16_data, expected_shape)
                 .map_err(LlmError::Backend)
-        } else if device.is_metal() {
+        } else if gpu {
             Err(LlmError::Load(format!("tensor {name} missing from checkpoint")))
         } else {
             warn!("Tensor '{name}' not found in checkpoint, using zeros");
@@ -177,9 +178,9 @@ fn load_safetensors(
 
     let load_tensor = |name: &str, shape: &[usize]| load(name, shape, false, false);
     // Hugging Face stores projection weights as [output, input].
-    let load_projection = |name: &str, shape: &[usize]| load(name, shape, device.is_metal(), false);
+    let load_projection = |name: &str, shape: &[usize]| load(name, shape, gpu, false);
     let load_qk = |name: &str, shape: &[usize]| {
-        load(name, shape, device.is_metal(), !config.rope_interleaved)
+        load(name, shape, gpu, !config.rope_interleaved)
     };
 
     let cfg = config;

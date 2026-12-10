@@ -1,60 +1,98 @@
-//! build.rs — compiles HIP kernels for AMD (ROCm) AND NVIDIA (CUDA via HIP).
-//!
-//! Requires either:
-//!   AMD:    export ROCM_PATH=/opt/rocm   (ROCm >= 6.0)
-//!   NVIDIA: export HIP_PLATFORM=nvidia   (HIP for NVIDIA)
+//! Compile PhysLLM kernels and bindings with the selected Linux HIP SDK.
+//! Set ROCM_PATH if the SDK is installed outside /opt/rocm.
 
-use std::{env, path::PathBuf, process::Command};
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn main() {
-    let rocm_path = env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
-    let out_dir   = PathBuf::from(env::var("OUT_DIR").unwrap());
-
-    // Detect platform
-    let hip_platform = env::var("HIP_PLATFORM").unwrap_or_else(|_| {
-        if std::path::Path::new("/opt/rocm/bin/hipcc").exists() {
-            "amd".to_string()
-        } else if std::path::Path::new("/usr/local/cuda/bin/nvcc").exists() {
-            "nvidia".to_string()
-        } else {
-            "amd".to_string()
-        }
-    });
-
-    println!("cargo:warning=PhysLLM GPU platform: {}", hip_platform);
-
     #[cfg(any(feature = "rocm", feature = "cuda"))]
-    {
-        compile_hip_kernels(&rocm_path, &out_dir, &hip_platform);
-        generate_hip_bindings(&rocm_path, &out_dir);
-    }
-
-    // Link flags
-    #[cfg(feature = "rocm")]
-    {
-        println!("cargo:rustc-link-search=native={rocm_path}/lib");
-        println!("cargo:rustc-link-lib=dylib=amdhip64");
-        println!("cargo:rustc-link-lib=dylib=rocblas");
-        println!("cargo:rustc-link-lib=dylib=hipblas");
-        println!("cargo:rerun-if-env-changed=ROCM_PATH");
-        println!("cargo:rerun-if-changed=../../kernels/");
-    }
-
-    #[cfg(feature = "cuda")]
-    {
-        let cuda_path = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
-        println!("cargo:rustc-link-search=native={}/lib64", cuda_path);
-        println!("cargo:rustc-link-lib=cudart");
-        println!("cargo:rustc-link-lib=cublas");
-        println!("cargo:rerun-if-env-changed=CUDA_PATH");
-        println!("cargo:rerun-if-changed=../../kernels/");
-    }
+    build_hip();
 }
 
 #[cfg(any(feature = "rocm", feature = "cuda"))]
-fn compile_hip_kernels(rocm_path: &str, out_dir: &PathBuf, hip_platform: &str) {
-    let hipcc = format!("{rocm_path}/bin/hipcc");
-    let kernel_dir = PathBuf::from("../../kernels");
+fn build_hip() {
+    for var in [
+        "ROCM_PATH",
+        "ROCM_LIB_DIR",
+        "PHYSLLM_GPU_ARCHS",
+        "HIP_PLATFORM",
+        "HIP_PATH",
+        "HIP_CLANG_PATH",
+        "HIP_DEVICE_LIB_PATH",
+        "CUDA_PATH",
+        "AR",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    println!("cargo:rerun-if-changed=../../kernels");
+
+    let amd = cfg!(feature = "rocm");
+    assert!(
+        !(amd && cfg!(feature = "cuda")),
+        "Select either ROCm or CUDA"
+    );
+    assert_eq!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux"),
+        "PhysLLM HIP builds require Linux. On macOS use ./build_macos.sh."
+    );
+
+    let root = PathBuf::from(env::var_os("ROCM_PATH").unwrap_or_else(|| "/opt/rocm".into()))
+        .canonicalize()
+        .expect("ROCM_PATH must point to an installed HIP SDK");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let hipcc = root.join("bin/hipcc");
+    assert!(hipcc.is_file(), "HIP compiler missing: {}", hipcc.display());
+    println!("cargo:rerun-if-changed={}", hipcc.display());
+    if amd {
+        for file in [".info/version", "version.txt"] {
+            let path = root.join(file);
+            if let Ok(version) = std::fs::read_to_string(&path) {
+                println!("cargo:rerun-if-changed={}", path.display());
+                println!("cargo:rustc-env=PHYSLLM_ROCM_VERSION={}", version.trim());
+                break;
+            }
+        }
+    }
+
+    compile_hip_kernels(&root, &hipcc, &out, amd);
+    generate_hip_bindings(&root, &out, amd);
+
+    if amd {
+        let lib_dir = env::var_os("ROCM_LIB_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                [root.join("lib"), root.join("lib64")]
+                    .into_iter()
+                    .find(|dir| dir.join("libamdhip64.so").is_file())
+            })
+            .expect("HIP runtime development library missing; set ROCM_LIB_DIR to its directory");
+        for lib in ["amdhip64", "hipblas"] {
+            let file = lib_dir.join(format!("lib{lib}.so"));
+            assert!(
+                file.is_file(),
+                "Missing ROCm development library: {}",
+                file.display()
+            );
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+        println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    } else {
+        let cuda = env::var("CUDA_PATH").unwrap_or_else(|_| "/usr/local/cuda".into());
+        println!("cargo:rustc-link-search=native={cuda}/lib64");
+        println!("cargo:rustc-link-lib=cudart");
+        println!("cargo:rustc-link-lib=cublas");
+    }
+    println!("cargo:rustc-link-lib=dylib=stdc++");
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+fn compile_hip_kernels(root: &Path, hipcc: &Path, out: &Path, amd: bool) {
+    let kernel_dir = Path::new("../../kernels");
 
     // ALL kernels (old + new GPU ops)
     let kernels = [
@@ -80,92 +118,124 @@ fn compile_hip_kernels(rocm_path: &str, out_dir: &PathBuf, hip_platform: &str) {
         "moe_router",
     ];
 
-    // Architecture flags based on platform
-    let arch_flags: Vec<String> = if hip_platform == "nvidia" {
-        vec![
-            "--offload-arch=sm_70".into(),  // V100
-            "--offload-arch=sm_80".into(),  // A100
-            "--offload-arch=sm_86".into(),  // RTX 3090
-            "--offload-arch=sm_89".into(),  // RTX 4090
-            "--offload-arch=sm_90".into(),  // H100
-        ]
-    } else {
-        vec![
-            "--offload-arch=gfx90a".into(),   // MI250X
-            "--offload-arch=gfx942".into(),   // MI300X
-            "--offload-arch=gfx1100".into(),  // RX 7900 XTX
-        ]
-    };
-
-    let mut compiled = Vec::new();
-
-    for kernel_name in &kernels {
-        let src = kernel_dir.join(format!("{}.hip", kernel_name));
-        let obj = out_dir.join(format!("{}.o", kernel_name));
-
-        if !src.exists() {
-            eprintln!("Warning: kernel {} not found, skipping", src.display());
-            continue;
+    let targets = env::var("PHYSLLM_GPU_ARCHS").unwrap_or_else(|_| {
+        if amd {
+            "gfx90a,gfx942,gfx950,gfx1100,gfx1200,gfx1201".into()
+        } else {
+            "sm_70,sm_80,sm_86,sm_89,sm_90".into()
         }
-        println!("cargo:rerun-if-changed={}", src.display());
-
-        let mut cmd = Command::new(&hipcc);
-        for flag in &arch_flags {
-            cmd.arg(flag);
+    });
+    let mut objects = Vec::new();
+    for kernel in kernels {
+        let src = kernel_dir.join(format!("{kernel}.hip"));
+        let obj = out.join(format!("{kernel}.o"));
+        let mut cmd = Command::new(hipcc);
+        cmd.env("HIP_PLATFORM", if amd { "amd" } else { "nvidia" });
+        if amd {
+            cmd.arg(format!("--rocm-path={}", root.display()));
         }
-        cmd.args([
-            "--rocm-path=/opt/rocm", "-O3", "-ffast-math", "-fPIC",
-            "-I", &format!("{rocm_path}/include"),
-            "-c", src.to_str().unwrap(),
-            "-o", obj.to_str().unwrap(),
-        ]);
-
-        match cmd.status() {
-            Ok(s) if s.success() => compiled.push(obj),
-            Ok(s) => eprintln!("hipcc failed ({s}) for {kernel_name}"),
-            Err(e) => eprintln!("hipcc not found ({e}); GPU acceleration unavailable"),
+        for target in targets.split(',').map(str::trim) {
+            let prefix = if amd { "gfx" } else { "sm_" };
+            assert!(
+                target.strip_prefix(prefix).is_some_and(|code| {
+                    !code.is_empty() && code.bytes().all(|c| c.is_ascii_hexdigit())
+                }),
+                "Invalid PHYSLLM_GPU_ARCHS target: {target:?}"
+            );
+            cmd.arg(format!("--offload-arch={target}"));
         }
+        cmd.args(["-O3", "-fPIC", "-I"])
+            .arg(root.join("include"))
+            .arg("-c")
+            .arg(&src)
+            .arg("-o")
+            .arg(&obj);
+        run(&mut cmd, kernel);
+        objects.push(obj);
     }
 
-    // Create static library from compiled objects
-    if !compiled.is_empty() {
-        let lib_path = out_dir.join("libphysllm_kernels.a");
-        let mut ar_cmd = Command::new("ar");
-        ar_cmd.args(["rcs", lib_path.to_str().unwrap()]);
-        for obj in &compiled {
-            ar_cmd.arg(obj.to_str().unwrap());
-        }
-        if ar_cmd.status().map(|s| s.success()).unwrap_or(false) {
-            println!("cargo:rustc-link-search=native={}", out_dir.display());
-            println!("cargo:rustc-link-lib=static=physllm_kernels");
-            println!("cargo:warning=Compiled {} GPU kernels", compiled.len());
-        }
+    // Publish a fresh archive so stale objects cannot survive a rebuild.
+    let archive = out.join("libphysllm_kernels.a");
+    let pending = out.join("libphysllm_kernels.pending.a");
+    if pending.exists() {
+        std::fs::remove_file(&pending).expect("remove incomplete kernel archive");
     }
+    run(
+        Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()))
+            .arg("rcs")
+            .arg(&pending)
+            .args(objects),
+        "archive HIP kernels",
+    );
+    std::fs::rename(pending, archive).expect("publish kernel archive");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=physllm_kernels");
 }
 
 #[cfg(any(feature = "rocm", feature = "cuda"))]
-fn generate_hip_bindings(rocm_path: &str, out_dir: &PathBuf) {
-    let hip_include = format!("{rocm_path}/include/hip/hip_runtime_api.h");
-    if !std::path::Path::new(&hip_include).exists() {
-        eprintln!("Warning: HIP headers not found, skipping bindgen");
-        // Write empty bindings
-        std::fs::write(out_dir.join("hip_bindings.rs"), "// No HIP bindings\n").ok();
-        return;
+fn run(command: &mut Command, step: &str) {
+    let status = command
+        .status()
+        .unwrap_or_else(|err| panic!("{step}: {command:?}: {err}"));
+    assert!(status.success(), "{step}: {command:?} exited with {status}");
+}
+
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+fn generate_hip_bindings(root: &Path, out: &Path, amd: bool) {
+    let include = root.join("include");
+    let header = include.join("hip/hip_runtime_api.h");
+    let mut builder = bindgen::Builder::default()
+        .header(header.to_str().expect("UTF-8 HIP header path"))
+        .clang_arg(format!("-I{}", include.display()))
+        .clang_arg(if amd {
+            "-D__HIP_PLATFORM_AMD__"
+        } else {
+            "-D__HIP_PLATFORM_NVIDIA__"
+        })
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    if amd {
+        // Bindgen loads libclang in-process, so it does not inherit amdclang's
+        // resource directory. A standalone Core SDK has its own built-in headers.
+        let llvm = root.join("llvm");
+        let sdk_libclang = llvm.join("lib");
+        let use_sdk_clang = match env::var_os("LIBCLANG_PATH") {
+            Some(path) => Path::new(&path)
+                .canonicalize()
+                .ok()
+                .zip(sdk_libclang.canonicalize().ok())
+                .is_some_and(|(selected, sdk)| selected == sdk),
+            None if sdk_libclang.join("libclang.so").is_file() => {
+                env::set_var("LIBCLANG_PATH", &sdk_libclang);
+                true
+            }
+            None => false,
+        };
+        println!("cargo:rerun-if-env-changed=LIBCLANG_PATH");
+        if use_sdk_clang {
+            let clang = llvm.join("bin/clang");
+            let resource = Command::new(&clang)
+                .arg("-print-resource-dir")
+                .output()
+                .expect("query ROCm clang resource directory");
+            assert!(
+                resource.status.success(),
+                "cannot query {}",
+                clang.display()
+            );
+            let resource = String::from_utf8(resource.stdout).expect("UTF-8 clang resource path");
+            builder = builder.clang_args(["-resource-dir", resource.trim()]);
+        }
+        builder = builder
+            .allowlist_function("hip(GetDevicePropertiesR[0-9]+|SetDevice|Stream(Create|Destroy|Synchronize)|GetLastError|RuntimeGetVersion|Malloc|Free|Memcpy|MemGetInfo)");
+    } else {
+        builder = builder
+            .allowlist_function("hip.*")
+            .allowlist_type("hip.*")
+            .allowlist_var("hip.*");
     }
-
-    let bindings = bindgen::Builder::default()
-        .header(hip_include)
-        .clang_arg(format!("-I{rocm_path}/include"))
-        .clang_arg("-D__HIP_PLATFORM_AMD__")
-        .allowlist_function("hip.*")
-        .allowlist_type("hip.*")
-        .allowlist_var("hip.*")
-        .derive_debug(true)
-        .derive_default(true)
+    builder
         .generate()
-        .expect("Failed to generate HIP bindings");
-
-    bindings
-        .write_to_file(out_dir.join("hip_bindings.rs"))
-        .expect("Failed to write bindings");
+        .expect("generate HIP bindings (check HIP headers and libclang)")
+        .write_to_file(out.join("hip_bindings.rs"))
+        .expect("write HIP bindings");
 }

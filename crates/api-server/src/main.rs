@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::info;
 
-use llm_core::{GenerateResponse, SamplingParams, FinishReason};
+use llm_core::{generate::FinishReason, GenerateResponse, SamplingParams};
 use sim_agent::{SimAgent, SimRequest};
 use domain_physics::{ConstantsDB, ChemicalFormula};
-use web_search::{SearchRouter, SearchConfig, SearchResponse};
+use web_search::{router::SearchResponse, SearchConfig, SearchRouter};
 
 pub struct AppState {
     pub sim_agent:     SimAgent,

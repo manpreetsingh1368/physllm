@@ -1,58 +1,75 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 
-__global__ void flash_attention_v2_kernel(
-    const __half* Q, const __half* K, const __half* V, __half* O,
-    int batch, int num_heads, int num_kv_heads,
-    int seq_q, int seq_kv, int head_dim, float scale
+namespace {
+constexpr int lanes = 128;
+
+// Each block owns one query. Online softmax keeps shared memory independent of
+// context length. Each lane computes its share of the dot product and output.
+__global__ void grouped_attention(
+    const __half* q, const __half* k, const __half* v, __half* out,
+    int heads, int kv_heads, int query_len, int key_len,
+    int capacity, int width, float scale
 ) {
-    int b = blockIdx.z;
-    int h = blockIdx.y;
-    int q_pos = blockIdx.x * blockDim.x + threadIdx.x;
-    if (q_pos >= seq_q) return;
+    const int query = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int lane = threadIdx.x;
+    const int causal_end = key_len - query_len + query + 1;
+    const size_t query_offset = (size_t(head) * query_len + query) * width;
+    const size_t cache_offset = size_t(kv_head) * capacity * width;
 
-    int kv_h = h * num_kv_heads / num_heads;
-    extern __shared__ float scores[];
+    __shared__ float dots[lanes];
+    __shared__ float old_weight;
+    __shared__ float new_weight;
+    extern __shared__ float output[];
+    for (int d = lane; d < width; d += lanes) output[d] = 0.0f;
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
 
-    float max_score = -1e38f;
-    for (int kv_pos = 0; kv_pos < seq_kv; kv_pos++) {
+    for (int key = 0; key < causal_end; ++key) {
+        const size_t offset = cache_offset + size_t(key) * width;
         float dot = 0.0f;
-        int q_off = ((b * num_heads + h) * seq_q + q_pos) * head_dim;
-        int k_off = ((b * num_kv_heads + kv_h) * seq_kv + kv_pos) * head_dim;
-        for (int d = 0; d < head_dim; d++)
-            dot += __half2float(Q[q_off + d]) * __half2float(K[k_off + d]);
-        scores[kv_pos] = dot * scale;
-        max_score = fmaxf(max_score, scores[kv_pos]);
-    }
-
-    float sum_exp = 0.0f;
-    for (int i = 0; i < seq_kv; i++) {
-        scores[i] = expf(scores[i] - max_score);
-        sum_exp += scores[i];
-    }
-    for (int i = 0; i < seq_kv; i++) scores[i] /= sum_exp;
-
-    int o_off = ((b * num_heads + h) * seq_q + q_pos) * head_dim;
-    for (int d = 0; d < head_dim; d++) {
-        float sum = 0.0f;
-        for (int kv_pos = 0; kv_pos < seq_kv; kv_pos++) {
-            int v_off = ((b * num_kv_heads + kv_h) * seq_kv + kv_pos) * head_dim;
-            sum += scores[kv_pos] * __half2float(V[v_off + d]);
+        for (int d = lane; d < width; d += lanes) {
+            dot += __half2float(q[query_offset + d]) * __half2float(k[offset + d]);
         }
-        O[o_off + d] = __float2half(sum);
+        dots[lane] = dot;
+        __syncthreads();
+        for (int step = lanes / 2; step > 0; step /= 2) {
+            if (lane < step) dots[lane] += dots[lane + step];
+            __syncthreads();
+        }
+
+        if (lane == 0) {
+            const float score = dots[0] * scale;
+            const float next_max = fmaxf(maximum, score);
+            old_weight = key == 0 ? 0.0f : expf(maximum - next_max);
+            new_weight = expf(score - next_max);
+            denominator = old_weight * denominator + new_weight;
+            maximum = next_max;
+        }
+        __syncthreads();
+        for (int d = lane; d < width; d += lanes) {
+            output[d] = old_weight * output[d] + new_weight * __half2float(v[offset + d]);
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) old_weight = 1.0f / denominator;
+    __syncthreads();
+    for (int d = lane; d < width; d += lanes) {
+        out[query_offset + d] = __float2half(output[d] * old_weight);
     }
 }
+}  // namespace
 
 extern "C" void launch_flash_attention_v2(
-    const void* Q, const void* K, const void* V, void* O,
-    int batch, int num_heads, int num_kv_heads,
-    int seq_q, int seq_kv, int head_dim, float scale, void* stream
+    const void* q, const void* k, const void* v, void* out,
+    int heads, int kv_heads, int query_len, int key_len,
+    int capacity, int width, float scale, void* stream
 ) {
-    dim3 block(256);
-    dim3 grid((seq_q + 255) / 256, num_heads, batch);
-    size_t smem = seq_kv * sizeof(float);
-    hipLaunchKernelGGL(flash_attention_v2_kernel,
-        grid, block, smem, (hipStream_t)stream,
-        (const __half*)Q, (const __half*)K, (const __half*)V, (__half*)O,
-        batch, num_heads, num_kv_heads, seq_q, seq_kv, head_dim, scale);
+    hipLaunchKernelGGL(grouped_attention,
+        dim3(query_len, heads), dim3(lanes), size_t(width) * sizeof(float),
+        (hipStream_t)stream, (const __half*)q, (const __half*)k, (const __half*)v, (__half*)out,
+        heads, kv_heads, query_len, key_len, capacity, width, scale);
 }

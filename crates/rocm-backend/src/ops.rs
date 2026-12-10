@@ -3,6 +3,7 @@
 //! These functions call our compiled HIP kernels (or rocBLAS) for each op.
 //! CPU fallback paths use ndarray + rayon.
 
+#[cfg(feature = "rocm")]
 use crate::hipblas_ffi::*;
 use crate::{DeviceTensor, GpuDevice, BackendError, Result};
 use half::f16;
@@ -28,35 +29,30 @@ pub fn matmul_f16(
 
     trace!("matmul_f16 [{m}x{k}] @ [{k}x{n}]");
 
-    if b.rows() != k {
+    if b.rows() != k || m.checked_mul(n) != Some(c.numel()) {
         return Err(BackendError::ShapeMismatch(
-            format!("matmul: a.cols ({k}) != b.rows ({})", b.rows())
+            format!("matmul: {:?} @ {:?} into {:?}", a.shape(), b.shape(), c.shape())
         ));
     }
 
     #[cfg(feature = "rocm")]
-    unsafe {
-        use crate::hip_ffi::*;
-        // rocBLAS is column-major; transpose A and B so we get row-major result
-        let alpha = f16::from_f32(1.0);
-        let beta  = f16::from_f32(0.0);
-        // Use hipblas for high-level BLAS
-        let handle = get_or_create_hipblas_handle(dev)?;
-
-        let err = hipblasHgemm(
-            handle,
-            HIPBLAS_OP_N, HIPBLAS_OP_N,
-            n as i32, m as i32, k as i32,
-            &alpha as *const _ as *const _,
-            b.raw_ptr() as *const _,  n as i32,
-            a.raw_ptr() as *const _,  k as i32,
-            &beta  as *const _ as *const _,
-            c.raw_ptr() as *mut _,    n as i32,
-        );
-        if err != 0 {
-            return Err(BackendError::Hip { code: err as i32, msg: "hipblasHgemm".into() });
+    dev.with_blas(|handle| {
+        // Column-major BLAS sees the row-major operands as transposed.
+        let alpha = f16::ONE;
+        let beta = f16::ZERO;
+        let err = unsafe {
+            hipblasHgemm(
+                handle, HIPBLAS_OP_N, HIPBLAS_OP_N,
+                n as i32, m as i32, k as i32,
+                &alpha, b.raw_ptr(), n as i32,
+                a.raw_ptr(), k as i32, &beta, c.raw_ptr(), n as i32,
+            )
+        };
+        if err != HIPBLAS_STATUS_SUCCESS {
+            return Err(BackendError::Hip { code: err, msg: "hipblasHgemm".into() });
         }
-    }
+        Ok(())
+    })?;
 
     #[cfg(not(feature = "rocm"))]
     {
@@ -94,11 +90,32 @@ pub fn matmul_f16_batch(
         return metal.matmul_batch(input, projections);
     }
 
+    #[cfg(not(feature = "rocm"))]
     if projections.iter().any(|(_, bias, _)| bias.is_some()) {
         return Err(BackendError::KernelLaunch("biased projection requires Metal".into()));
     }
-    for (weights, _, output) in projections {
+    #[cfg(feature = "rocm")]
+    if projections.iter().any(|(weights, bias, _)| {
+        bias.is_some_and(|bias| bias.shape() != [weights.cols()])
+    }) {
+        return Err(BackendError::ShapeMismatch("HIP projection bias shape".into()));
+    }
+
+    for (weights, _bias, output) in projections {
         matmul_f16(dev, input, weights, output)?;
+        #[cfg(feature = "rocm")]
+        if let Some(bias) = _bias {
+            if output.numel() == 0 {
+                continue;
+            }
+            unsafe {
+                launch_projection_bias(
+                    output.raw_ptr().cast(), bias.raw_ptr().cast(),
+                    output.numel(), bias.numel(), dev.raw_stream(),
+                );
+            }
+            dev.synchronise()?;
+        }
     }
     Ok(())
 }
@@ -210,6 +227,11 @@ pub fn rms_norm(
 
 #[cfg(feature = "rocm")]
 extern "C" {
+    fn launch_projection_bias(
+        output: *mut std::ffi::c_void, bias: *const std::ffi::c_void,
+        len: usize, width: usize, stream: *mut std::ffi::c_void,
+    );
+
     fn flash_attention_hip(
         stream: *mut std::ffi::c_void,
         q: *const f16, k: *const f16, v: *const f16, out: *mut f16,
@@ -326,16 +348,6 @@ fn cpu_rms_norm(
     Ok(())
 }
 
-// Stub — in real code this would cache the handle in thread-local storage
-#[cfg(feature = "rocm")]
-unsafe fn get_or_create_hipblas_handle(
-    _dev: &GpuDevice,
-) -> Result<hipblasHandle_t> {
-    let mut handle = std::ptr::null_mut();
-    hipblasCreate(&mut handle);
-    Ok(handle)
-}
-
 // ══════════════════════════════════════════════════════════════════════════════
 // NEW GPU-ONLY OPERATIONS (added for 100% GPU compute)
 // ══════════════════════════════════════════════════════════════════════════════
@@ -378,13 +390,14 @@ extern "C" {
     );
     fn launch_kv_cache_update(
         cache: *mut std::ffi::c_void, new_kv: *const std::ffi::c_void,
-        position: i32, num_heads: i32, head_dim: i32, stream: *mut std::ffi::c_void,
+        position: i32, rows: i32, capacity: i32, num_heads: i32, head_dim: i32,
+        stream: *mut std::ffi::c_void,
     );
     fn launch_flash_attention_v2(
         q: *const std::ffi::c_void, k: *const std::ffi::c_void,
         v: *const std::ffi::c_void, o: *mut std::ffi::c_void,
-        batch: i32, num_heads: i32, num_kv_heads: i32,
-        seq_q: i32, seq_kv: i32, head_dim: i32, scale: f32,
+        num_heads: i32, num_kv_heads: i32,
+        seq_q: i32, seq_kv: i32, capacity: i32, head_dim: i32, scale: f32,
         stream: *mut std::ffi::c_void,
     );
     fn launch_adam_update(
@@ -564,11 +577,26 @@ pub fn kv_cache_update_gpu(
     }
 
     #[cfg(any(feature = "rocm", feature = "cuda"))]
-    unsafe {
-        launch_kv_cache_update(
-            cache.raw_ptr() as *mut _, new_kv.raw_ptr() as *const _,
-            position as i32, num_heads as i32, head_dim as i32, dev.raw_stream(),
-        );
+    {
+        let capacity = cache.rows();
+        if num_heads == 0 || head_dim == 0 || cache.shape() != [num_heads, capacity, head_dim] {
+            return Err(BackendError::ShapeMismatch("HIP KV cache shape".into()));
+        }
+        let row_width = num_heads * head_dim;
+        let rows = new_kv.numel() / row_width;
+        if new_kv.numel() % row_width != 0 || position > capacity || rows > capacity - position {
+            return Err(BackendError::ShapeMismatch("HIP KV cache update range".into()));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        unsafe {
+            launch_kv_cache_update(
+                cache.raw_ptr().cast(), new_kv.raw_ptr().cast(),
+                position as i32, rows as i32, capacity as i32,
+                num_heads as i32, head_dim as i32, dev.raw_stream(),
+            );
+        }
     }
     dev.synchronise()
 }
@@ -586,16 +614,26 @@ pub fn flash_attention_v2(
         return metal.attention(q, k, v, out, num_heads, num_kv_heads, seq_q, seq_kv, head_dim);
     }
 
-    let scale = 1.0 / (head_dim as f32).sqrt();
     #[cfg(any(feature = "rocm", feature = "cuda"))]
-    unsafe {
-        launch_flash_attention_v2(
-            q.raw_ptr() as *const _, k.raw_ptr() as *const _,
-            v.raw_ptr() as *const _, out.raw_ptr() as *mut _,
-            1, num_heads as i32, num_kv_heads as i32,
-            seq_q as i32, seq_kv as i32, head_dim as i32,
-            scale, dev.raw_stream(),
-        );
+    {
+        let capacity = k.rows();
+        if num_heads == 0 || num_kv_heads == 0 || num_heads % num_kv_heads != 0
+            || head_dim == 0 || seq_q == 0 || seq_q > seq_kv || seq_kv > capacity
+            || k.shape() != [num_kv_heads, capacity, head_dim] || v.shape() != k.shape()
+            || num_heads.checked_mul(seq_q).and_then(|n| n.checked_mul(head_dim)) != Some(q.numel())
+            || out.numel() != q.numel()
+        {
+            return Err(BackendError::ShapeMismatch("HIP grouped-query attention".into()));
+        }
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        unsafe {
+            launch_flash_attention_v2(
+                q.raw_ptr().cast(), k.raw_ptr().cast(), v.raw_ptr().cast(), out.raw_ptr().cast(),
+                num_heads as i32, num_kv_heads as i32,
+                seq_q as i32, seq_kv as i32, capacity as i32, head_dim as i32,
+                scale, dev.raw_stream(),
+            );
+        }
     }
     dev.synchronise()
 }

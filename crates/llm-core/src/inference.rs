@@ -79,7 +79,7 @@ impl InferenceEngine {
         let cfg = &self.config;
         let rows = tokens.len();
         let hd = cfg.hidden_dim;
-        let mut hidden = if self.device.is_metal() {
+        let mut hidden = if self.device.is_metal() || self.device.is_rocm() {
             let position = self.kv_caches.first().map_or(0, |cache| cache.current_len);
             if position + rows > cfg.max_seq_len {
                 return Err(LlmError::ContextOverflow { tokens: position + rows, max: cfg.max_seq_len });
@@ -89,7 +89,7 @@ impl InferenceEngine {
                     return Err(LlmError::Load(format!("token {token} is outside the vocabulary")));
                 }
                 i32::try_from(token)
-                    .map_err(|_| LlmError::Load("token ID exceeds the Metal embedding index range".into()))
+                    .map_err(|_| LlmError::Load("token ID exceeds the GPU embedding index range".into()))
             }).collect::<Result<Vec<_>>>()?;
             let ids = DeviceTensor::from_slice(&token_ids, &[rows])?;
             let mut embedding = DeviceTensor::alloc(&[rows, hd])?;
@@ -183,7 +183,7 @@ impl InferenceEngine {
         ).map_err(|e| LlmError::Backend(e))?;
 
         // 2. Q/K/V projections (GPU matmul)
-        let mut q = DeviceTensor::alloc(&[rows, hd])
+        let mut q = DeviceTensor::alloc(&[rows, cfg.num_heads * cfg.head_dim])
             .map_err(|e| LlmError::Backend(e))?;
         let mut k = DeviceTensor::alloc(&[rows, kv_dim])
             .map_err(|e| LlmError::Backend(e))?;
@@ -332,6 +332,10 @@ impl InferenceEngine {
                 for tokens in prefix.chunks(32) {
                     self.forward_tokens(tokens)?;
                     self.advance_metal_cache(tokens.len());
+                }
+            } else if self.device.is_rocm() {
+                for tokens in prefix.chunks(32) {
+                    self.forward_tokens(tokens)?;
                 }
             } else {
                 for &token in prefix {
