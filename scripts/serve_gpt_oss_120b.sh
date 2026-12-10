@@ -13,6 +13,12 @@ if [[ -f .env ]]; then
     set +a
 fi
 
+max_model_len="${PHYSLLM_MAX_MODEL_LEN:-131072}"
+if [[ ! "$max_model_len" =~ ^[1-9][0-9]{0,5}$ ]] || (( max_model_len > 131072 )); then
+    echo "PHYSLLM_MAX_MODEL_LEN must be an integer between 1 and 131072." >&2
+    exit 1
+fi
+
 model_dir="${1:-$HOME/models/gpt-oss-120b}"
 if (( $# > 1 )) || [[ ! -f "$model_dir/config.json" || ! -f "$model_dir/model.safetensors.index.json" ]]; then
     echo "Usage: $0 [directory containing the GPT-OSS-120B MXFP4 checkpoint]" >&2
@@ -110,7 +116,8 @@ else
         --mount "type=bind,src=$model_dir,dst=/model,readonly" \
         -e HF_HUB_OFFLINE=1 -e VLLM_ROCM_USE_AITER=1 \
         "$vllm_image" /model --served-model-name openai/gpt-oss-120b \
-        --max-model-len 8192 --gpu-memory-utilization 0.85 >/dev/null
+        --max-model-len "$max_model_len" --gpu-memory-utilization 0.85 \
+        --enable-auto-tool-choice --tool-call-parser openai >/dev/null
 fi
 
 if docker container inspect "$webui" >/dev/null 2>&1; then

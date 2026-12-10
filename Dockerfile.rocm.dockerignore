@@ -1,0 +1,11 @@
+**
+!Dockerfile.rocm
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!kernels/
+!kernels/**
+**/.env
+**/.env.*
+**/target

@@ -163,6 +163,50 @@ cargo run --release --locked -p llm-core --features rocm --example gpu_inference
   models/Qwen2.5-Coder-0.5B-Instruct "Write a Python function that adds two numbers." 24
 ```
 
+### Compile and run the native Rust source with Docker
+
+On the Linux AMD GPU server, build the image from the repository root. Docker
+uses AMD's ROCm 10.2 development image and compiles the Rust chat app, inference
+CLI, and HIP kernels. `gfx942` is the target for MI300X.
+
+```bash
+docker build -f Dockerfile.rocm --build-arg PHYSLLM_GPU_ARCHS=gfx942 -t physllm-rocm:local .
+```
+
+First check GPU access with the compiled CLI:
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+  --entrypoint /usr/local/bin/gpu_inference physllm-rocm:local
+```
+
+To run native browser chat, place a Qwen2 Instruct checkpoint in your server
+model directory. For example, with the Hugging Face CLI installed:
+
+```bash
+hf download Qwen/Qwen2.5-Coder-0.5B-Instruct \
+  --local-dir "$HOME/models/Qwen2.5-Coder-0.5B-Instruct"
+
+docker run --rm --name physllm-native-chat \
+  --device=/dev/kfd --device=/dev/dri \
+  -p 127.0.0.1:3781:3780 \
+  -v "$HOME/models:/models:ro" -v physllm-native-chat-data:/data \
+  physllm-rocm:local
+```
+
+To use Brave Search, load your configured `.env` with
+`set -a; source ./.env; set +a` and add `--env BRAVE_API_KEY` before the image
+name. The Docker build excludes your local credentials.
+
+To reach native chat from your Mac, forward its server port and open [http://127.0.0.1:3781](http://127.0.0.1:3781):
+
+```bash
+ssh -N -L 127.0.0.1:3781:127.0.0.1:3781 user@rocm-host
+```
+
+This image runs the native Qwen2 chat and inference CLI. The separate
+[GPT-OSS-120B deployment](#gpt-oss-120b-browser-chat-on-amd) runs through vLLM.
+
 ### Other builds
 
 ```bash
@@ -177,7 +221,9 @@ cargo run --release --locked -p llm-core --features rocm --example gpu_inference
 
 ### GPT-OSS-120B browser chat on AMD
 
-Serve OpenAI GPT-OSS-120B from a local MXFP4 checkpoint with vLLM and connect through Open WebUI. This setup was tested on a single AMD Instinct MI300X with ROCm 10.2.0 on the host. It uses pinned Docker images and an 8,192-token context for the trial.
+Serve OpenAI GPT-OSS-120B from a local MXFP4 checkpoint with vLLM and connect through Open WebUI. This setup was tested on a single AMD Instinct MI300X with ROCm 10.2.0 on the host. It uses pinned Docker images and defaults to the checkpoint's 131,072-token
+context. Set `PHYSLLM_MAX_MODEL_LEN` in the server's `.env` for a smaller limit.
+Recreate only the model container to apply a different limit.
 
 On the Linux ROCm server, install Docker and download the Hugging Face model files if they are missing. The root safetensors shards, index, and tokenizer are sufficient for vLLM.
 
@@ -235,6 +281,31 @@ apply new environment settings. Saved Open WebUI settings take precedence over
 environment defaults. In **Settings → Documents**, select Docling and use
 `http://physllm-gptoss-docling:5001` if the existing web UI has a saved extraction
 configuration. OCR coverage depends on installed language packs and scan quality.
+
+#### Create a downloadable PDF in Open WebUI
+
+Install the bundled **PDF Export** Workspace Tool from the server checkout
+after Open WebUI starts:
+
+```bash
+python3 scripts/open_webui/install_pdf_export.py
+```
+
+This command uses the private loopback UI at port 3780. For an instance with
+login enabled, set `OPEN_WEBUI_TOKEN` to a session or API token with permission
+to create Workspace Tools before running it.
+
+The launcher enables vLLM's OpenAI tool-call parser. If upgrading a running
+container started without that flag, recreate the `physllm-gptoss120b`
+container so Docker applies the new command.
+
+The installer attaches **PDF Export** to the GPT-OSS-120B model so it is
+available by default in new chats. Refresh an existing chat to reload the
+model settings. Ask
+“Use PDF Export to create a blank one-page PDF named blank.pdf.” The download
+belongs to the signed-in user. The exporter supports blank pages and
+plain text in the Windows-1252 character set and keeps spaces in code samples.
+For incoming PDFs, use the Docling upload flow above.
 
 ### GPT-OSS-20B (Recommended)
 

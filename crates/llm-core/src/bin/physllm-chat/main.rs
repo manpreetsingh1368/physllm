@@ -235,8 +235,11 @@ async fn main() -> anyhow::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".physllm/chats.json"));
 
-    let listener =
-        tokio::net::TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await?;
+    let bind = std::env::var("PHYSLLM_CHAT_BIND")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse::<std::net::IpAddr>()
+        .context("invalid PHYSLLM_CHAT_BIND")?;
+    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let store = Store::open(path)?;
     let checkpoint = LocalCheckpoint::open(&directory)?;
     ensure!(

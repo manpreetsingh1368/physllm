@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:10.2.0-full
+FROM ${ROCM_IMAGE} AS build
+
+USER root
+ARG RUST_VERSION=1.100.1
+ARG PHYSLLM_GPU_ARCHS=gfx942
+ENV ROCM_PATH=/opt/rocm \
+    HIP_PLATFORM=amd \
+    PHYSLLM_GPU_ARCHS=${PHYSLLM_GPU_ARCHS} \
+    CARGO_HOME=/opt/cargo \
+    RUSTUP_HOME=/opt/rustup \
+    PATH=/opt/cargo/bin:$PATH
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential ca-certificates curl pkg-config && \
+    rm -rf /var/lib/apt/lists/*
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh && \
+    sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" && \
+    rm /tmp/rustup-init.sh
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY kernels ./kernels
+RUN cargo build --release --locked -p llm-core --features rocm,web-chat \
+    --bin physllm-chat --example gpu_inference
+
+FROM ${ROCM_IMAGE} AS runtime
+
+USER root
+COPY --from=build /src/target/release/physllm-chat /usr/local/bin/physllm-chat
+COPY --from=build /src/target/release/examples/gpu_inference /usr/local/bin/gpu_inference
+ENV LD_LIBRARY_PATH=/opt/rocm/lib \
+    PHYSLLM_CHAT_BIND=0.0.0.0 \
+    PHYSLLM_CHAT_MODEL=/models/Qwen2.5-Coder-0.5B-Instruct \
+    PHYSLLM_CHAT_STORE=/data/chats.json
+EXPOSE 3780
+ENTRYPOINT ["/usr/local/bin/physllm-chat"]
