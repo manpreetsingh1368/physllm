@@ -166,6 +166,31 @@ cargo run --release --locked -p llm-core --features rocm --example gpu_inference
 
 ## Load and Serve Models
 
+### GPT-OSS-120B browser chat on AMD
+
+Serve OpenAI GPT-OSS-120B from a local MXFP4 checkpoint with vLLM and connect through Open WebUI. This setup was tested on a single AMD Instinct MI300X with ROCm 10.2.0 on the host. It uses pinned Docker images and an 8,192-token context for the trial.
+
+On the Linux ROCm server, install Docker and download the Hugging Face model files if they are missing. The root safetensors shards, index, and tokenizer are sufficient for vLLM.
+
+```bash
+hf download openai/gpt-oss-120b --local-dir "$HOME/models/gpt-oss-120b" \
+  --exclude 'original/*' 'metal/*'
+./scripts/serve_gpt_oss_120b.sh "$HOME/models/gpt-oss-120b"
+docker logs -f physllm-gptoss120b
+```
+
+The first launch compiles GPU kernels and can take several minutes. Check readiness on the server with `curl -fsS http://127.0.0.1:3800/health`. Rerunning the script starts the existing containers with their saved configuration.
+
+On your Mac, forward the loopback-only web UI port over SSH. Replace `user@rocm-host` with your server login.
+
+```bash
+ssh -N -L 127.0.0.1:3780:127.0.0.1:3780 user@rocm-host
+```
+
+Open [http://127.0.0.1:3780](http://127.0.0.1:3780) and select `openai/gpt-oss-120b`. The trial UI uses SSH for access and has web login disabled. Both server ports bind to loopback.
+
+To pause the trial and free GPU memory, run `docker stop physllm-gptoss-webui physllm-gptoss120b` on the server. The Open WebUI data volume keeps chat history between launches.
+
 ### GPT-OSS-20B (Recommended)
 
 20.9B parameter MoE model from OpenAI. Apache 2.0 license. Fits in 16GB VRAM.
