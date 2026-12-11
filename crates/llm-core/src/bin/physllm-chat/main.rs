@@ -21,6 +21,8 @@ use std::{
 use tokio::sync::{mpsc, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
+
+mod openai;
 use web_search::{SearchConfig, SearchRouter};
 
 const CONTEXT: usize = 2048;
@@ -218,6 +220,7 @@ struct App {
     device: String,
     model_name: String,
     search: SearchRouter,
+    openai_key: Option<String>,
 }
 
 type Shared = Arc<App>;
@@ -239,6 +242,13 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "127.0.0.1".into())
         .parse::<std::net::IpAddr>()
         .context("invalid PHYSLLM_CHAT_BIND")?;
+    let openai_key = std::env::var("PHYSLLM_OPENAI_API_KEY").ok();
+    if let Some(key) = &openai_key {
+        ensure!(
+            !key.trim().is_empty(),
+            "PHYSLLM_OPENAI_API_KEY must be nonempty"
+        );
+    }
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
     let store = Store::open(path)?;
     let checkpoint = LocalCheckpoint::open(&directory)?;
@@ -263,6 +273,7 @@ async fn main() -> anyhow::Result<()> {
         store: Mutex::new(store),
         generation: Arc::new(Semaphore::new(1)),
         device,
+        openai_key,
         search: SearchRouter::new(SearchConfig {
             request_timeout_s: 8,
             ..SearchConfig::default()
@@ -274,40 +285,45 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or("Qwen2")
             .to_owned(),
     });
-    let router = Router::new()
-        .route("/", get(|| async { Html(include_str!("index.html")) }))
-        .route(
-            "/style.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("style.css"),
-                )
-            }),
-        )
-        .route(
-            "/chat.js",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("chat.js"),
-                )
-            }),
-        )
-        .route(
-            "/api/device",
-            get(|State(app): State<Shared>| async move {
-                Json(serde_json::json!({
-                    "device": app.device,
-                    "model": app.model_name,
-                    "maxFiles": MAX_FILES,
-                    "maxFileBytes": MAX_FILE_BYTES,
-                }))
-            }),
-        )
-        .route("/api/chats", get(list_chats).post(create_chat))
-        .route("/api/chats/:id", get(get_chat).delete(delete_chat))
-        .route("/api/chats/:id/messages", post(send_message))
+    let router = if app.openai_key.is_some() {
+        openai::router()
+    } else {
+        Router::new()
+            .route("/", get(|| async { Html(include_str!("index.html")) }))
+            .route(
+                "/style.css",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                        include_str!("style.css"),
+                    )
+                }),
+            )
+            .route(
+                "/chat.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        include_str!("chat.js"),
+                    )
+                }),
+            )
+            .route(
+                "/api/device",
+                get(|State(app): State<Shared>| async move {
+                    Json(serde_json::json!({
+                        "device": app.device,
+                        "model": app.model_name,
+                        "maxFiles": MAX_FILES,
+                        "maxFileBytes": MAX_FILE_BYTES,
+                    }))
+                }),
+            )
+            .route("/api/chats", get(list_chats).post(create_chat))
+            .route("/api/chats/:id", get(get_chat).delete(delete_chat))
+            .route("/api/chats/:id/messages", post(send_message))
+    };
+    let router = router
         .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(app);
 
