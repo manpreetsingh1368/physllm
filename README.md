@@ -97,6 +97,31 @@ context. To change the port, set `PHYSLLM_CHAT_PORT`. Set
 These controls are part of PhysLLM Chat. The GPT-OSS-120B Docker setup below
 uses a separate Open WebUI instance.
 
+### Open WebUI on macOS
+
+With Docker Desktop running and the Qwen2 Instruct checkpoint installed from the
+macOS steps above, run this from the repository root:
+
+```bash
+./scripts/run_open_webui_macos.sh
+```
+
+Open [localhost:3000](http://127.0.0.1:3000). Keep the launcher terminal open
+while you chat. Press **Ctrl+C** to stop the inference process and the Open WebUI
+container started by the launcher. The Docker volume
+`physllm-macos-open-webui-data` keeps your Open WebUI chats.
+
+Open WebUI runs in Docker and connects to the Rust inference process running
+directly on macOS. The model uses Metal and defaults to the local
+Qwen2.5-Coder-0.5B-Instruct checkpoint. Set `PHYSLLM_CHAT_MODEL` to choose another
+Qwen2 Instruct checkpoint or `PHYSLLM_CHAT_CONTEXT` to change the 4,096-token
+context. The local endpoint supports text chat and streaming replies.
+
+Open WebUI binds to localhost on port 3000. Docker reaches the host inference
+API at port 3782 using a bearer token stored in `.physllm/open-webui-api-key`.
+If `BRAVE_API_KEY` is set in `.env` when the container is created, the launcher
+configures Brave as Open WebUI's search provider.
+
 ## Quick Start (Docker — Fastest)
 
 Serve GPT-OSS-20B in one command:
